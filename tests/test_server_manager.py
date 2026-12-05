@@ -448,6 +448,7 @@ def test_unified_ecosystem_install_flow(monkeypatch: pytest.MonkeyPatch, tmp_pat
     # 2. Non-interactive (pytest / CI / isolated desktop) generates certs safely without hanging on GUI prompts
     deferred = run_ecosystem_install(cfg, dry_run=False)
     assert deferred["interactive_desktop"] is False
+    assert deferred["status"] != "configured"
     assert deferred["certs"]["ready"] is True
     assert not get_install_marker_path(cfg).exists()
 

@@ -84,25 +84,50 @@ def ensure_roshi_tls_certs(
                 desired_dns.add(clean[: -len(".local")] + ".localhost")
 
     sorted_dns = sorted(desired_dns)
-    existing_sans = sans_meta.read_text(encoding="utf-8").splitlines() if sans_meta.exists() else []
-    need_ca = not (ca_crt.exists() and ca_key.exists())
-    need_leaf = (
-        need_ca
-        or force_regenerate_leaf
-        or not (leaf_crt.exists() and leaf_key.exists())
-        or set(sorted_dns) != set(existing_sans)
-    )
+    lock_file = certs_dir / ".certgen.lock"
+    acquired = False
+    for _ in range(40):
+        try:
+            fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                if (datetime.datetime.now().timestamp() - lock_file.stat().st_mtime) > 15.0:
+                    lock_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            import time
 
-    if need_ca or need_leaf:
-        _generate_with_cryptography(
-            ca_crt=ca_crt,
-            ca_key=ca_key,
-            leaf_crt=leaf_crt,
-            leaf_key=leaf_key,
-            dns_names=sorted_dns,
-            create_ca=need_ca,
+            time.sleep(0.05)
+
+    try:
+        existing_sans = sans_meta.read_text(encoding="utf-8").splitlines() if sans_meta.exists() else []
+        need_ca = not (ca_crt.exists() and ca_key.exists())
+        need_leaf = (
+            need_ca
+            or force_regenerate_leaf
+            or not (leaf_crt.exists() and leaf_key.exists())
+            or set(sorted_dns) != set(existing_sans)
         )
-        sans_meta.write_text("\n".join(sorted_dns) + "\n", encoding="utf-8")
+
+        if need_ca or need_leaf:
+            _generate_with_cryptography(
+                ca_crt=ca_crt,
+                ca_key=ca_key,
+                leaf_crt=leaf_crt,
+                leaf_key=leaf_key,
+                dns_names=sorted_dns,
+                create_ca=need_ca,
+            )
+            sans_meta.write_text("\n".join(sorted_dns) + "\n", encoding="utf-8")
+    finally:
+        if acquired:
+            try:
+                lock_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     return {
         "ready": ca_crt.exists() and leaf_crt.exists() and leaf_key.exists(),

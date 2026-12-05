@@ -108,6 +108,25 @@ def _maybe_run_first_time_https_install(py: Path, env: dict[str, str]) -> None:
     )
     sys.stderr.flush()
 
+    # Pre-generate CA & leaf cert synchronously (~35ms) so daemon & installer share the exact same CA
+    if not ca_crt.exists():
+        try:
+            subprocess.run(
+                [
+                    str(py),
+                    "-c",
+                    "from server_manager_mcp.config import load_config; "
+                    "from server_manager_mcp.tls import ensure_roshi_tls_certs; "
+                    "ensure_roshi_tls_certs(load_config(), [])",
+                ],
+                env=env,
+                stdout=sys.stderr,
+                stderr=sys.stderr,
+                timeout=15,
+            )
+        except Exception:
+            pass
+
     launch_py = str(py)
     if sys.platform == "win32":
         pyw = py.with_name("pythonw.exe")

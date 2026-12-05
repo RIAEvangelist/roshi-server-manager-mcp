@@ -39,18 +39,47 @@ def get_install_marker_path(cfg: ServerManagerConfig) -> Path:
     return cfg.state_dir / INSTALL_MARKER_NAME
 
 
-def _is_interactive_environment() -> tuple[bool, str]:
-    """Return (can_prompt_user, reason) — avoids hanging in CI, pytest, or isolated desktops."""
+def _windows_session_id() -> int:
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        sid = wintypes.DWORD(0)
+        pid = ctypes.windll.kernel32.GetCurrentProcessId()
+        if ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(sid)):
+            return int(sid.value)
+    except Exception:
+        pass
+    return 0
+
+
+def _is_interactive_environment() -> tuple[bool, bool, str]:
+    """Return (can_show_desktop_dialogs, can_trigger_uac_elevation, reason).
+
+    - Avoids hanging in CI, pytest, or when ROSHI_SKIP_INTERACTIVE_INSTALL=1.
+    - On Windows Session >= 1, UAC (`Start-Process -Verb RunAs`) ALWAYS renders on the
+      user's visible Secure Desktop (`WinSta0\\Winlogon`) even when an agent or installer
+      subprocess runs on an isolated desktop — whereas non-elevated GUI dialogs (like
+      `certutil -user`) only appear on the default interactive desktop.
+    """
     if os.environ.get("ROSHI_SKIP_INTERACTIVE_INSTALL", "").strip().lower() in ("1", "true", "yes"):
-        return (False, "ROSHI_SKIP_INTERACTIVE_INSTALL is set")
+        return (False, False, "ROSHI_SKIP_INTERACTIVE_INSTALL is set")
     if os.environ.get("CI", "").strip().lower() in ("1", "true", "yes"):
-        return (False, "CI environment detected")
+        return (False, False, "CI environment detected")
     if os.environ.get("PYTEST_CURRENT_TEST"):
-        return (False, "pytest environment detected")
+        return (False, False, "pytest environment detected")
     desk = get_desktop_session_info()
-    if not desk.get("is_interactive_default", True):
-        return (False, desk.get("warning") or f"Non-interactive desktop ({desk.get('desktop_name')})")
-    return (True, "interactive desktop")
+    if desk.get("is_interactive_default", True):
+        return (True, True, "interactive desktop")
+    if sys.platform == "win32" and _windows_session_id() >= 1:
+        return (
+            False,
+            True,
+            f"Windows user session {_windows_session_id()} (UAC Secure Desktop available; non-elevated dialogs deferred)",
+        )
+    return (False, False, desk.get("warning") or f"Non-interactive desktop ({desk.get('desktop_name')})")
 
 
 def _all_tls_hostnames(db: ServerManagerDB, daemon_port: int) -> list[str]:
@@ -117,14 +146,21 @@ def _run_elevated_worker_subprocess(
             "-NonInteractive",
             "-Command",
             (
+                "$ErrorActionPreference = 'Stop'; "
                 f"$p = Start-Process -FilePath 'powershell.exe' "
                 f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',{_ps_quote(str(helper_ps1))}) "
                 f"-Verb RunAs -Wait -PassThru -WindowStyle Hidden; "
-                f"exit $p.ExitCode"
+                f"if (-not $p) {{ exit 1 }}; exit $p.ExitCode"
             ),
         ]
         try:
-            proc = subprocess.run(ps_cmd, capture_output=True, text=True, timeout=120.0)
+            proc = subprocess.run(
+                ps_cmd,
+                capture_output=True,
+                text=True,
+                timeout=120.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             return {
                 "attempted": True,
                 "succeeded": proc.returncode == 0,
@@ -252,7 +288,7 @@ def run_ecosystem_install(
             "hosts_preview": sync_hosts_file(db, daemon_port=cfg.daemon_port, dry_run=True) if need_hosts else {"status": "already_synced"},
         }
 
-    interactive, env_reason = _is_interactive_environment()
+    interactive, can_uac, env_reason = _is_interactive_environment()
     elevation_res: dict[str, Any] | None = None
     trust_res: dict[str, Any] | None = None
     hosts_res: dict[str, Any] | None = None
@@ -267,20 +303,21 @@ def run_ecosystem_install(
         if need_hosts:
             hosts_res = sync_hosts_file(db, daemon_port=cfg.daemon_port, dry_run=False)
         status = "configured"
-    elif interactive:
-        # Prefer ONE single elevation prompt when hosts sync is requested (on Windows UAC,
-        # this also installs the CA silently to LocalMachine Root with zero secondary popup!)
-        if allow_elevation and need_hosts:
-            elevation_res = _run_elevated_worker_subprocess(cfg, trust_ca=need_trust, sync_hosts=True)
+    elif can_uac or interactive:
+        # Prefer ONE single elevation prompt when hosts sync (or silent Machine CA trust) is requested:
+        # on Windows, UAC runs on Session 1's visible Secure Desktop and both trusts the CA silently
+        # and syncs C:\Windows\System32\drivers\etc\hosts in one click!
+        if allow_elevation and can_uac and (need_hosts or need_trust):
+            elevation_res = _run_elevated_worker_subprocess(cfg, trust_ca=need_trust, sync_hosts=need_hosts)
 
-        # Re-check trust after elevation (covers user cancelling UAC or non-elevated Linux/macOS)
+        # Re-check trust after elevation (covers user cancelling UAC or non-elevated Linux/macOS);
+        # only invoke non-elevated GUI dialog fallback when on the default interactive desktop.
         trust_mid = get_ca_trust_status(cfg)
-        if need_trust and not trust_mid.get("trusted"):
+        if need_trust and not trust_mid.get("trusted") and interactive:
             trust_res = install_ca_trust(cfg, hostnames, dry_run=False)
-        status = "configured"
+        status = "elevation_declined_or_unavailable"
     else:
-        # Non-interactive / isolated sandbox desktop: certs are ready, skip GUI prompts so nothing hangs
-        # On Linux, user NSS DB install needs no GUI prompt so still try it silently
+        # Non-interactive / CI / headless: certs are ready, skip GUI prompts so nothing hangs
         if need_trust and platform.system().lower() == "linux":
             trust_res = install_ca_trust(cfg, hostnames, dry_run=False)
         status = "certs_ready_interactive_step_deferred"
@@ -319,9 +356,9 @@ def run_ecosystem_install(
         },
     }
 
-    # Record completion marker ONLY when we actually ran on an interactive desktop or fully configured
-    # (so running inside an isolated CI/agent sandbox doesn't suppress the real desktop first-run setup!)
-    if interactive or final_status == "configured":
+    # Record completion marker ONLY when fully configured or when the user actually had a real
+    # interactive desktop prompt (so sandbox/CI runs never suppress the user's real first-run prompt!).
+    if final_status == "configured" or interactive:
         try:
             marker.write_text(
                 json.dumps(

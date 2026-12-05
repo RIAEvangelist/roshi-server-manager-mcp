@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ecosystem &amp; Install — Roshi's Server Manager MCP</title>
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <nav>
+    <a class="brand" href="index.html"><img src="assets/logo.png" alt="Logo" /> Roshi's Server Manager MCP</a>
+    <div class="links">
+      <a href="index.html">Overview</a>
+      <a href="security.html">Security &amp; Keisaku</a>
+      <a class="active" href="ecosystem.html">Ecosystem &amp; Install</a>
+      <a href="https://github.com/RIAEvangelist/roshi-server-manager-mcp">GitHub</a>
+    </div>
+  </nav>
+  <main>
+    <section class="hero">
+      <span class="pill">Antigravity · Hermes · Codex · Claude Code · VS Code / GitHub Copilot</span>
+      <h1>Install Anywhere &amp; Connect the Roshi / TWiN Ecosystem</h1>
+      <p>Zero-touch <code>bootstrap_mcp.py</code> setup across every major MCP host, plus canonical <code>roshi.&lt;service&gt;.local</code> hostnames for every sibling Roshi MCP.</p>
+    </section>
+    <section class="card">
+      <h2>VS Code &amp; GitHub Copilot (<code>.vscode/mcp.json</code>)</h2>
+      <pre>{
+  "servers": {
+    "roshi-server-manager-mcp": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["bootstrap_mcp.py"]
+    }
+  }
+}</pre>
+    </section>
+    <section class="card">
+      <h2>Nous Research Hermes Agent (<code>config.yaml</code>)</h2>
+      <pre>mcp_servers:
+  roshi-server-manager-mcp:
+    command: python
+    args: ["bootstrap_mcp.py"]</pre>
+    </section>
+    <section class="card">
+      <h2>Canonical Roshi Local Hostnames</h2>
+      <p><code>roshi.servers.local</code> (:8790) · <code>roshi.models.local</code> (:8780) · <code>roshi.board.local</code> (:8785) · <code>roshi.speech.local</code> (:8765) · <code>roshi.recorder.local</code> · <code>roshi.signal.local</code> · <code>roshi.chat.local</code> · <code>roshi.messages.local</code> · <code>roshi.transcription.local</code></p>
+    </section>
+  </main>
+</body>
+</html>

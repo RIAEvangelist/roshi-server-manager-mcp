@@ -1,0 +1,19 @@
+{
+  "name": "roshi-server-manager-mcp",
+  "displayName": "Roshi's Server Manager MCP",
+  "version": "0.1.0",
+  "description": "Cross-platform local server & port manager with exposure detection (local / intranet / internet), server cards with avatars & blurbs, live local-vs-internet network traffic monitor, behavioral threat detection, and Roshi's Keisaku desktop warning & strike controls.",
+  "author": {
+    "name": "RIAEvangelist (Roshi)",
+    "url": "https://github.com/RIAEvangelist"
+  },
+  "homepage": "https://riaevangelist.github.io/roshi-server-manager-mcp/",
+  "repository": "https://github.com/RIAEvangelist/roshi-server-manager-mcp",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Run server manager doctor and scan all open ports and running servers on my system",
+    "Show me which servers or ports are exposed to the intranet or internet and check live network traffic",
+    "Start the Server Manager daemon and give me the live dashboard URL",
+    "Check for any suspicious beacons, C2 patterns, or unauthorized listeners"
+  ]
+}

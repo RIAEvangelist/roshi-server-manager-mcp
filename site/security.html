@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Security &amp; Keisaku — Roshi's Server Manager MCP</title>
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <nav>
+    <a class="brand" href="index.html"><img src="assets/logo.png" alt="Logo" /> Roshi's Server Manager MCP</a>
+    <div class="links">
+      <a href="index.html">Overview</a>
+      <a class="active" href="security.html">Security &amp; Keisaku</a>
+      <a href="ecosystem.html">Ecosystem &amp; Install</a>
+      <a href="https://github.com/RIAEvangelist/roshi-server-manager-mcp">GitHub</a>
+    </div>
+  </nav>
+  <main>
+    <section class="hero">
+      <span class="pill">警策 · ROSHI'S WATCH</span>
+      <h1>Behavioral Threat Detection &amp; Keisaku Remediation</h1>
+      <p>Monitors live sockets, processes, and traffic cadence across Windows, macOS, and Linux — coalescing repeated hits into one escalating alert rather than flooding your screen.</p>
+    </section>
+    <section class="grid">
+      <article class="card"><h2>What It Detects</h2><p>Periodic C2 beaconing, reverse shells &amp; LOLBin external sockets, known C2/backdoor/crypto-miner ports + Abuse.ch Feodo IP IOCs, temp-directory executables, unauthorized exposed listeners, and scan/exfiltration fan-out bursts.</p></article>
+      <article class="card"><h2>Three Judgments</h2><p><strong>Strike with Keisaku:</strong> captures JSON forensic snapshot to <code>~/RoshiServers/forensics/</code>, kills offending tree, optional cross-platform firewall block.<br><strong>Let It Pass:</strong> snoozes alert.<br><strong>Not a Threat:</strong> pins SHA-256/path allowlist rule.</p></article>
+      <article class="card"><h2>Blatant Multi-Channel Alerts</h2><p>Arcane-style standalone native browser app window (Edge/Chrome/Brave/Chromium), Tkinter fallback, standard OS toast + DND detection, and optional spoken warnings via <code>roshi-speech-mcp</code>.</p></article>
+    </section>
+  </main>
+</body>
+</html>

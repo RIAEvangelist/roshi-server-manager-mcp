@@ -1,0 +1,22 @@
+:root {
+  --bg: #08101c; --card: #0f1b2e; --border: #243652; --gold: #d4a853;
+  --text: #e8eff8; --muted: #93a4bc; --accent: #38bdf8; --ok: #34d399; --danger: #f87171;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); line-height: 1.55; }
+nav { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 14px 28px; border-bottom: 1px solid var(--border); background: rgba(10,18,32,0.95); position: sticky; top: 0; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; color: var(--text); text-decoration: none; }
+.brand img { width: 32px; height: 32px; border-radius: 8px; }
+.links { display: flex; gap: 18px; flex-wrap: wrap; }
+.links a { color: var(--muted); text-decoration: none; font-weight: 600; font-size: 14px; }
+.links a:hover, .links a.active { color: var(--gold); }
+main { max-width: 1060px; margin: 0 auto; padding: 36px 24px 64px; display: grid; gap: 24px; }
+.hero { display: grid; gap: 14px; padding: 28px; background: linear-gradient(135deg, #101f36, #0a1424); border: 1px solid var(--border); border-radius: 16px; }
+h1 { margin: 0; font-size: clamp(26px, 4vw, 38px); color: #fff; }
+h2 { margin: 0 0 10px; font-size: 18px; color: var(--gold); }
+p { margin: 0; color: #c7d5e8; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; display: grid; gap: 8px; }
+pre { margin: 0; padding: 14px; background: #050b14; border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; font-size: 13px; color: #dbeafe; }
+code { font-family: ui-monospace, Consolas, monospace; color: var(--accent); }
+.pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: rgba(212,168,83,0.18); color: #f6d992; border: 1px solid var(--gold); width: fit-content; }

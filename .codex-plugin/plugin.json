@@ -1,0 +1,47 @@
+{
+  "name": "roshi-server-manager-mcp",
+  "version": "0.1.0",
+  "description": "Cross-platform local server & port manager, exposure scanner (local / intranet / internet), roshi.*.local local hostnames, live traffic breakdown, behavioral threat detector, and Roshi's Keisaku warning & strike controls.",
+  "author": {
+    "name": "RIAEvangelist (Roshi)",
+    "url": "https://github.com/RIAEvangelist"
+  },
+  "homepage": "https://riaevangelist.github.io/roshi-server-manager-mcp/",
+  "repository": "https://github.com/RIAEvangelist/roshi-server-manager-mcp",
+  "license": "MIT",
+  "keywords": [
+    "server-manager",
+    "port-scanner",
+    "network-monitor",
+    "security",
+    "keisaku",
+    "mcp",
+    "local-first",
+    "twin"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Roshi's Server Manager MCP",
+    "shortDescription": "Cross-platform server/port manager, roshi.*.local hostnames, traffic monitor & Keisaku threat guardian",
+    "longDescription": "Manage registered local servers with Zen-Cyber avatars and blurbs, discover all open ports and classify real exposure (local only, intranet, or exposed to the internet via public NIC, UPnP, or tunnels), monitor live local vs intranet vs internet network traffic, route canonical roshi.<service>.local domains, and respond to beacons, reverse shells, LOLBins, and suspicious listeners with Roshi's Keisaku.",
+    "developerName": "RIAEvangelist (Roshi)",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Run server manager doctor and scan all open ports and running servers on my system.",
+      "Show me which servers or ports are exposed to the intranet or internet and check live network traffic.",
+      "Sync roshi.*.local hostnames and open the live Server Manager dashboard."
+    ],
+    "websiteURL": "https://riaevangelist.github.io/roshi-server-manager-mcp/",
+    "termsOfServiceURL": "https://github.com/RIAEvangelist/roshi-server-manager-mcp/blob/main/LICENSE",
+    "brandColor": "#D4A853",
+    "composerIcon": "./assets/logo.png",
+    "logo": "./assets/logo.png",
+    "supportURL": "https://github.com/RIAEvangelist/roshi-server-manager-mcp/issues"
+  }
+}

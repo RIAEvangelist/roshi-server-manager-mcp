@@ -1,0 +1,790 @@
+"""Always-on cross-platform Supervisor Daemon: HTTP + SSE API, live dashboard, continuous port/traffic/threat monitor."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import platform
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psutil
+
+from .avatars import get_preset_asset, list_avatar_presets, save_uploaded_avatar
+from .config import ServerManagerConfig, load_config, save_settings
+from .dashboard import DASHBOARD_HTML
+from .db import ServerManagerDB
+from .hostnames import collect_hostname_routes, get_hosts_sync_status, sync_hosts_file
+from .keisaku import (
+    find_app_mode_browser,
+    get_roshi_speech_status,
+    notify_roshi_speech,
+    render_keisaku_standalone_html,
+    resolve_threat_alert,
+    trigger_blatant_alert,
+)
+from .platform_net import (
+    detect_firewall_backend,
+    get_desktop_session_info,
+    get_os_notification_status,
+    install_os_autostart,
+    is_admin_or_root,
+    remove_os_autostart,
+)
+from .scanner import scan_listening_ports
+from .supervisor import ServerSupervisor
+from .threat_detector import ThreatDetector
+from .traffic import NetworkTrafficMonitor
+
+ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
+
+
+class DaemonCore:
+    """Shared state and continuous background monitor for Roshi's Server Manager."""
+
+    def __init__(self, cfg: ServerManagerConfig) -> None:
+        self.cfg = cfg
+        self.cfg.ensure_dirs()
+        self.db = ServerManagerDB(cfg.db_path)
+        self.supervisor = ServerSupervisor(cfg, self.db)
+        self.traffic = NetworkTrafficMonitor(self.db)
+        self.detector = ThreatDetector(cfg, self.db)
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._monitor_thread: threading.Thread | None = None
+        self._last_scan: dict[str, Any] = {}
+        self._last_traffic: dict[str, Any] = {}
+        self._state_version = 0
+        self._state_cond = threading.Condition()
+
+    def run_cycle(self, force_refresh_network: bool = False, emit_popups: bool = True) -> dict[str, Any]:
+        self.supervisor.tick_managed_servers()
+        scan = scan_listening_ports(
+            self.db,
+            include_upnp=self.cfg.check_upnp,
+            include_firewall=self.cfg.check_firewall,
+            force_refresh_network=force_refresh_network,
+        )
+        traffic = self.traffic.snapshot(live_listeners=scan.get("listeners"))
+        new_alerts = self.detector.evaluate(scan, traffic)
+
+        with self._lock:
+            self._last_scan = scan
+            self._last_traffic = traffic
+
+        if emit_popups and new_alerts:
+            for al in new_alerts:
+                try:
+                    trigger_blatant_alert(self.cfg, self.db, al)
+                except Exception:
+                    pass
+
+        self.notify_state_changed()
+        return {"scan": scan, "traffic": traffic, "new_alerts": new_alerts}
+
+    def notify_state_changed(self) -> None:
+        with self._state_cond:
+            self._state_version += 1
+            self._state_cond.notify_all()
+
+    def start_monitor(self) -> None:
+        if self._monitor_thread and self._monitor_thread.is_alive():
+            return
+        self.supervisor.auto_start_configured_servers()
+
+        def _loop() -> None:
+            while not self._stop_event.is_set():
+                try:
+                    self.run_cycle(force_refresh_network=False, emit_popups=True)
+                except Exception:
+                    pass
+                interval = max(2.0, float(self.cfg.scan_interval_sec or 4.0))
+                self._stop_event.wait(interval)
+
+        self._monitor_thread = threading.Thread(target=_loop, daemon=True, name="rsm-monitor")
+        self._monitor_thread.start()
+
+    def stop_monitor(self) -> None:
+        self._stop_event.set()
+        self.notify_state_changed()
+
+    def get_full_state(self) -> dict[str, Any]:
+        with self._lock:
+            if not self._last_scan:
+                self.run_cycle(force_refresh_network=False, emit_popups=False)
+            scan = self._last_scan
+            traffic = self._last_traffic
+
+        listeners = scan.get("listeners") or []
+        app_exe, app_name = find_app_mode_browser()
+        return {
+            "host": platform.node(),
+            "os": f"{platform.system()} {platform.release()}",
+            "pid": os.getpid(),
+            "config": self.cfg.to_safe_dict(),
+            "os_notifications": get_os_notification_status(),
+            "desktop_session": get_desktop_session_info(),
+            "speech_status": get_roshi_speech_status(self.cfg),
+            "app_browser": {"available": bool(app_exe), "name": app_name or "none"},
+            "hostnames": get_hosts_sync_status(self.db, daemon_port=self.cfg.daemon_port),
+            "servers": self.supervisor.list_servers(live_listeners=listeners),
+            "scan": scan,
+            "traffic": traffic,
+            "alerts": self.db.list_alerts(status="all", limit=100),
+            "allowlist": self.db.list_allowlist_rules(),
+            "forensics": self.db.list_forensics(limit=40),
+            "events": self.db.list_events(limit=60),
+            "intel": self.detector.get_intel_status(),
+        }
+
+    def doctor(self) -> dict[str, Any]:
+        st = self.get_full_state()
+        open_alerts = [a for a in st["alerts"] if a["status"] == "open"]
+        return {
+            "status": "ok",
+            "host": st["host"],
+            "os": st["os"],
+            "admin_or_root": is_admin_or_root(),
+            "firewall_backend": detect_firewall_backend(),
+            "os_notifications": st["os_notifications"],
+            "desktop_session": st["desktop_session"],
+            "speech_status": st["speech_status"],
+            "app_browser": st["app_browser"],
+            "config": st["config"],
+            "registered_servers_count": len(st["servers"]),
+            "open_ports_counts": st["scan"].get("counts", {}),
+            "traffic_scope_counts": st["traffic"].get("scope_counts", {}),
+            "open_threat_alerts_count": len(open_alerts),
+            "allowlist_rules_count": len(st["allowlist"]),
+            "forensics_count": len(st["forensics"]),
+            "intel": st["intel"],
+        }
+
+    def trigger_test_alert(self, launch_popup: bool = True) -> dict[str, Any]:
+        """Create a safe simulated C2 beacon alert so the user can test Roshi's Keisaku popup & controls."""
+        test_fp = f"test-keisaku-{uuid.uuid4().hex[:8]}"
+        alert, _ = self.db.create_or_bump_alert(
+            {
+                "fingerprint": test_fp,
+                "category": "c2_beacon",
+                "severity": "critical",
+                "title": "[SIMULATED] Suspicious periodic beacon to 203.0.113.42:4444 (dozing_monk.bin)",
+                "summary": (
+                    "This is a safe test alert from Roshi's Server Manager. No real process will be terminated if you "
+                    "choose Strike with Keisaku — a simulated forensic snapshot will be saved instead."
+                ),
+                "pid": 0,
+                "process_name": "dozing_monk_test.bin",
+                "exe_path": "/tmp/dozing_monk_test.bin (simulated)",
+                "local_addr": "127.0.0.1",
+                "local_port": 54321,
+                "remote_addr": "203.0.113.42",
+                "remote_port": 4444,
+                "exposure": "internet_outbound",
+                "evidence": {
+                    "is_test": True,
+                    "mean_interval_sec": 30.0,
+                    "cv": 0.03,
+                    "samples": 6,
+                },
+            }
+        )
+        popup_res = {"popup_launched": False, "method": "disabled"}
+        if launch_popup:
+            popup_res = trigger_blatant_alert(self.cfg, self.db, alert)
+        self.db.add_event("test_keisaku_alert", "Triggered safe test Roshi Keisaku warning.", severity="warn")
+        self.notify_state_changed()
+        return {"status": "ok", "alert": alert, "popup": popup_res}
+
+
+def build_http_server(
+    core: DaemonCore,
+    host: str | None = None,
+    port: int | None = None,
+    require_auth: bool = False,
+) -> ThreadingHTTPServer:
+    bind_host = host or core.cfg.daemon_host
+    bind_port = int(core.cfg.daemon_port if port is None else port)
+    token = core.cfg.daemon_token
+
+    if bind_host not in ("127.0.0.1", "localhost", "::1") and not (require_auth and token):
+        raise ValueError(
+            "Refusing to bind Server Manager Daemon to non-loopback address without --require-auth and ROSHI_SERVER_DAEMON_TOKEN."
+        )
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _check_auth(self) -> bool:
+            if not (require_auth or (token and bind_host not in ("127.0.0.1", "localhost", "::1"))):
+                return True
+            hdr = self.headers.get("Authorization", "")
+            if hdr == f"Bearer {token}":
+                return True
+            self._send_json({"error": "Unauthorized"}, status=401)
+            return False
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(min(length, 8 * 1024 * 1024))
+            try:
+                val = json.loads(raw.decode("utf-8"))
+                return val if isinstance(val, dict) else {}
+            except Exception:
+                return {}
+
+        def _send_bytes(self, data: bytes, content_type: str, status: int = 200) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _send_json(self, obj: Any, status: int = 200) -> None:
+            data = json.dumps(obj, default=str).encode("utf-8")
+            self._send_bytes(data, "application/json; charset=utf-8", status=status)
+
+        def _maybe_proxy_by_hostname(self, method: str) -> bool:
+            """If Host header matches a registered `roshi.<service>.local` / `.localhost` route, reverse-proxy to that server."""
+            host_hdr = (self.headers.get("Host") or "").strip().lower().split(":", 1)[0]
+            if not host_hdr or host_hdr in ("127.0.0.1", "localhost", "::1", "roshi.servers.local", "roshi.servers.localhost"):
+                return False
+            routes = collect_hostname_routes(core.db, daemon_port=core.cfg.daemon_port)
+            target = next(
+                (r for r in routes if not r.get("builtin") and r.get("port") and host_hdr in (r["hostname"], r["localhost_alias"])),
+                None,
+            )
+            if not target:
+                return False
+            upstream_url = f"http://{target['target_host']}:{int(target['port'])}{self.path}"
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(min(length, 16 * 1024 * 1024)) if length > 0 else None
+            fwd_headers = {
+                k: v
+                for k, v in self.headers.items()
+                if k.lower() not in ("host", "connection", "content-length")
+            }
+            try:
+                with httpx.Client(timeout=15.0, trust_env=False, follow_redirects=False) as client:
+                    resp = client.request(method, upstream_url, content=body, headers=fwd_headers)
+                self.send_response(resp.status_code)
+                for hk, hv in resp.headers.items():
+                    if hk.lower() not in ("transfer-encoding", "connection", "content-encoding", "content-length"):
+                        self.send_header(hk, hv)
+                self.send_header("Content-Length", str(len(resp.content)))
+                self.end_headers()
+                self.wfile.write(resp.content)
+            except Exception as exc:
+                self._send_json(
+                    {"error": f"Upstream '{target['name']}' ({target['hostname']} -> :{target['port']}) unreachable: {exc}"},
+                    status=502,
+                )
+            return True
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self._maybe_proxy_by_hostname("GET"):
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/" or path == "/index.html":
+                self._send_bytes(DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                return
+
+            if path.startswith("/keisaku/"):
+                aid = urllib.parse.unquote(path.split("/", 2)[2]).strip()
+                alert = core.db.get_alert(aid)
+                if not alert:
+                    self._send_bytes(
+                        b"<html><body style='background:#08101c;color:#e6eef8;font-family:sans-serif;padding:24px;'><h2>Alert not found or already cleared.</h2></body></html>",
+                        "text/html; charset=utf-8",
+                        status=404,
+                    )
+                    return
+                html_doc = render_keisaku_standalone_html(alert, core.cfg.daemon_base_url)
+                self._send_bytes(html_doc.encode("utf-8"), "text/html; charset=utf-8")
+                return
+
+            if path in ("/assets/logo.png", "/assets/logo.svg"):
+                fname = path.rsplit("/", 1)[-1]
+                logo = ASSETS_DIR / fname
+                if logo.exists():
+                    ctype = "image/png" if fname.endswith(".png") else "image/svg+xml"
+                    self._send_bytes(logo.read_bytes(), ctype)
+                    return
+                self._send_json({"error": "logo not found"}, status=404)
+                return
+
+            if path.startswith("/api/v1/avatars/preset/"):
+                pid = path.rsplit("/", 1)[-1]
+                data_bytes, ctype = get_preset_asset(pid)
+                self._send_bytes(data_bytes, ctype)
+                return
+
+            if path.startswith("/api/v1/avatars/file/"):
+                fname = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+                if not fname or "/" in fname or "\\" in fname or ".." in fname:
+                    self._send_json({"error": "invalid filename"}, status=400)
+                    return
+                fpath = core.cfg.avatars_dir / fname
+                if not fpath.exists() or not fpath.is_file():
+                    self._send_json({"error": "avatar not found"}, status=404)
+                    return
+                ctype = mimetypes.guess_type(str(fpath))[0] or "application/octet-stream"
+                self._send_bytes(fpath.read_bytes(), ctype)
+                return
+
+            if not self._check_auth():
+                return
+
+            if path == "/api/v1/health":
+                self._send_json({"status": "ok", "pid": os.getpid(), "version": "0.1.0"})
+                return
+
+            if path == "/api/v1/doctor":
+                self._send_json(core.doctor())
+                return
+
+            if path == "/api/v1/state":
+                self._send_json(core.get_full_state())
+                return
+
+            if path == "/api/v1/avatars/presets":
+                self._send_json({"presets": list_avatar_presets()})
+                return
+
+            if path == "/api/v1/servers":
+                st = core.get_full_state()
+                self._send_json({"servers": st["servers"]})
+                return
+
+            if path.startswith("/api/v1/servers/") and path.endswith("/logs"):
+                sid = urllib.parse.unquote(path.split("/")[4])
+                tail = int((qs.get("tail") or ["120"])[0])
+                try:
+                    self._send_json(core.supervisor.read_server_logs(sid, tail_lines=tail))
+                except KeyError as exc:
+                    self._send_json({"error": str(exc)}, status=404)
+                return
+
+            if path.startswith("/api/v1/servers/") and path.endswith("/health"):
+                sid = urllib.parse.unquote(path.split("/")[4])
+                try:
+                    self._send_json(core.supervisor.check_health(sid))
+                except KeyError as exc:
+                    self._send_json({"error": str(exc)}, status=404)
+                return
+
+            if path == "/api/v1/scan":
+                st = core.get_full_state()
+                self._send_json(st["scan"])
+                return
+
+            if path == "/api/v1/traffic":
+                scope = (qs.get("scope") or ["all"])[0]
+                st = core.get_full_state()
+                if scope == "all":
+                    self._send_json(st["traffic"])
+                else:
+                    self._send_json(core.traffic.snapshot(scope_filter=scope, live_listeners=st["scan"].get("listeners")))
+                return
+
+            if path == "/api/v1/alerts":
+                status = (qs.get("status") or ["all"])[0]
+                self._send_json({"alerts": core.db.list_alerts(status=status, limit=150)})
+                return
+
+            if path == "/api/v1/allowlist":
+                self._send_json({"rules": core.db.list_allowlist_rules()})
+                return
+
+            if path == "/api/v1/forensics":
+                self._send_json({"forensics": core.db.list_forensics(limit=60)})
+                return
+
+            if path == "/api/v1/hostnames":
+                self._send_json(get_hosts_sync_status(core.db, daemon_port=core.cfg.daemon_port))
+                return
+
+            if path == "/api/v1/events":
+                # Server-Sent Events live stream
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                last_v = -1
+                try:
+                    while not core._stop_event.is_set():
+                        with core._state_cond:
+                            if core._state_version == last_v:
+                                core._state_cond.wait(timeout=5.0)
+                            cur_v = core._state_version
+                        if cur_v != last_v:
+                            last_v = cur_v
+                            payload = json.dumps(core.get_full_state(), default=str)
+                            self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        else:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+
+            self._send_json({"error": f"Unknown endpoint: {path}"}, status=404)
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self._maybe_proxy_by_hostname("POST"):
+                return
+            if not self._check_auth():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            body = self._read_json()
+
+            try:
+                if path == "/api/v1/servers":
+                    srv = core.supervisor.register_server(body)
+                    core.notify_state_changed()
+                    self._send_json({"status": "ok", "server": srv})
+                    return
+
+                if path.startswith("/api/v1/servers/") and path.endswith("/start"):
+                    sid = urllib.parse.unquote(path.split("/")[4])
+                    res = core.supervisor.start_server(sid)
+                    core.notify_state_changed()
+                    self._send_json(res)
+                    return
+
+                if path.startswith("/api/v1/servers/") and path.endswith("/stop"):
+                    sid = urllib.parse.unquote(path.split("/")[4])
+                    res = core.supervisor.stop_server(sid, force=bool(body.get("force")))
+                    core.notify_state_changed()
+                    self._send_json(res)
+                    return
+
+                if path.startswith("/api/v1/servers/") and path.endswith("/restart"):
+                    sid = urllib.parse.unquote(path.split("/")[4])
+                    res = core.supervisor.restart_server(sid)
+                    core.notify_state_changed()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/ports/allocate":
+                    port = core.supervisor.allocate_free_port(
+                        start_port=int(body.get("start_port") or 8100),
+                        end_port=int(body.get("end_port") or 8999),
+                        host=str(body.get("host") or "127.0.0.1"),
+                    )
+                    self._send_json({"status": "ok", "port": port})
+                    return
+
+                if path == "/api/v1/avatars/upload":
+                    saved = save_uploaded_avatar(
+                        core.cfg.avatars_dir,
+                        filename=str(body.get("filename") or "avatar.png"),
+                        data_b64=str(body.get("data_b64") or ""),
+                    )
+                    self._send_json({"status": "ok", **saved})
+                    return
+
+                if path == "/api/v1/scan":
+                    res = core.run_cycle(
+                        force_refresh_network=bool(body.get("force_refresh", True)),
+                        emit_popups=bool(body.get("emit_popups", True)),
+                    )
+                    self._send_json(res["scan"])
+                    return
+
+                if path == "/api/v1/alerts/test":
+                    res = core.trigger_test_alert(launch_popup=bool(body.get("launch_popup", True)))
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/speech/test":
+                    res = notify_roshi_speech(
+                        core.cfg,
+                        {
+                            "alert_id": "speech-test",
+                            "severity": "high",
+                            "title": "Test spoken alert from Roshi Server Manager",
+                        },
+                        force=True,
+                    )
+                    self._send_json(res)
+                    return
+
+                if path.startswith("/api/v1/alerts/") and path.endswith("/resolve"):
+                    aid = urllib.parse.unquote(path.split("/")[4])
+                    res = resolve_threat_alert(
+                        core.cfg,
+                        core.db,
+                        aid,
+                        decision=str(body.get("decision") or ""),
+                        block_firewall=bool(body.get("block_firewall", False)),
+                        snooze_minutes=body.get("snooze_minutes"),
+                        note=str(body.get("note") or ""),
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    core.notify_state_changed()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/allowlist":
+                    rule = core.db.add_allowlist_rule(
+                        match_type=str(body.get("match_type") or "process_name"),
+                        match_value=str(body.get("match_value") or ""),
+                        category=str(body.get("category") or "*"),
+                        label=str(body.get("label") or ""),
+                        note=str(body.get("note") or ""),
+                    )
+                    core.notify_state_changed()
+                    self._send_json({"status": "ok", "rule": rule})
+                    return
+
+                if path == "/api/v1/threat-intel/refresh":
+                    res = core.detector.refresh_threat_intel()
+                    core.notify_state_changed()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/settings":
+                    save_settings(core.cfg, body)
+                    core.notify_state_changed()
+                    self._send_json({"status": "ok", "config": core.cfg.to_safe_dict()})
+                    return
+
+                if path == "/api/v1/hostnames/sync":
+                    res = sync_hosts_file(
+                        core.db,
+                        daemon_port=core.cfg.daemon_port,
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    core.notify_state_changed()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/daemon/autostart":
+                    act = str(body.get("action") or "install").lower()
+                    if act == "remove":
+                        res = remove_os_autostart()
+                    else:
+                        res = install_os_autostart(core.cfg, dry_run=bool(body.get("dry_run", False)))
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/daemon/shutdown":
+                    self._send_json({"status": "shutting_down"})
+                    threading.Thread(target=lambda: (time.sleep(0.2), core.stop_monitor(), os._exit(0)), daemon=True).start()
+                    return
+
+                self._send_json({"error": f"Unknown endpoint: {path}"}, status=404)
+            except KeyError as exc:
+                self._send_json({"error": str(exc)}, status=404)
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            if not self._check_auth():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                if path.startswith("/api/v1/servers/"):
+                    sid = urllib.parse.unquote(path.split("/")[4])
+                    res = core.supervisor.unregister_server(sid, stop_if_running=True)
+                    core.notify_state_changed()
+                    self._send_json(res)
+                    return
+                if path.startswith("/api/v1/allowlist/"):
+                    rid = urllib.parse.unquote(path.split("/")[4])
+                    ok = core.db.delete_allowlist_rule(rid)
+                    core.notify_state_changed()
+                    self._send_json({"status": "deleted" if ok else "not_found", "rule_id": rid})
+                    return
+                self._send_json({"error": f"Unknown endpoint: {path}"}, status=404)
+            except KeyError as exc:
+                self._send_json({"error": str(exc)}, status=404)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+
+    class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    return ReusableThreadingHTTPServer((bind_host, bind_port), Handler)
+
+
+# ── Background Daemon Control ─────────────────────────────────────────────────
+
+
+def is_daemon_running(cfg: ServerManagerConfig) -> tuple[bool, dict[str, Any]]:
+    headers = {"Authorization": f"Bearer {cfg.daemon_token}"} if cfg.daemon_token else {}
+    try:
+        with httpx.Client(timeout=1.5, trust_env=False) as client:
+            r = client.get(f"{cfg.daemon_base_url}/api/v1/health", headers=headers)
+            if r.status_code == 200:
+                return (True, r.json())
+    except Exception:
+        pass
+    return (False, {})
+
+
+def start_daemon_background(cfg: ServerManagerConfig, wait_sec: float = 8.0) -> dict[str, Any]:
+    up, info = is_daemon_running(cfg)
+    if up:
+        return {"status": "already_running", "dashboard_url": cfg.daemon_base_url, **info}
+
+    cfg.ensure_dirs()
+    log_path = cfg.logs_dir / "daemon.log"
+    log_fh = open(log_path, "ab")
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = repo_root + (os.pathsep + existing_pp if existing_pp else "")
+
+    py_exe = sys.executable
+    if sys.platform == "win32":
+        pyw = Path(py_exe).with_name("pythonw.exe")
+        if pyw.exists():
+            py_exe = str(pyw)
+
+    cmd = [
+        py_exe,
+        "-m",
+        "server_manager_mcp.daemon",
+        "serve",
+        "--host",
+        cfg.daemon_host,
+        "--port",
+        str(cfg.daemon_port),
+    ]
+    kwargs: dict[str, Any] = {
+        "env": env,
+        "stdout": log_fh,
+        "stderr": subprocess.STDOUT,
+        "stdin": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **kwargs)
+    log_fh.close()
+
+    deadline = time.time() + wait_sec
+    while time.time() < deadline:
+        up, info = is_daemon_running(cfg)
+        if up:
+            return {"status": "started", "pid": info.get("pid", proc.pid), "dashboard_url": cfg.daemon_base_url, "log_path": str(log_path)}
+        time.sleep(0.25)
+
+    return {
+        "status": "starting_timeout",
+        "pid": proc.pid,
+        "dashboard_url": cfg.daemon_base_url,
+        "log_path": str(log_path),
+    }
+
+
+def stop_daemon_background(cfg: ServerManagerConfig) -> dict[str, Any]:
+    up, info = is_daemon_running(cfg)
+    if not up:
+        return {"status": "not_running"}
+    headers = {"Authorization": f"Bearer {cfg.daemon_token}"} if cfg.daemon_token else {}
+    try:
+        with httpx.Client(timeout=2.5, trust_env=False) as client:
+            client.post(f"{cfg.daemon_base_url}/api/v1/daemon/shutdown", headers=headers)
+    except Exception:
+        pid = info.get("pid")
+        if pid and psutil.pid_exists(int(pid)):
+            try:
+                psutil.Process(int(pid)).terminate()
+            except Exception:
+                pass
+    time.sleep(0.4)
+    return {"status": "stopped", "pid": info.get("pid")}
+
+
+def serve_forever(host: str | None = None, port: int | None = None, require_auth: bool = False) -> int:
+    cfg = load_config()
+    if host:
+        cfg.daemon_host = host
+    if port:
+        cfg.daemon_port = int(port)
+    core = DaemonCore(cfg)
+    server = build_http_server(core, host=cfg.daemon_host, port=cfg.daemon_port, require_auth=require_auth)
+    cfg.daemon_pid_path.write_text(str(os.getpid()), encoding="utf-8")
+    core.start_monitor()
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        core.stop_monitor()
+        server.server_close()
+        try:
+            cfg.daemon_pid_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Roshi's Server Manager Always-On Daemon")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_serve = sub.add_parser("serve", help="Run daemon in foreground")
+    p_serve.add_argument("--host", default=None)
+    p_serve.add_argument("--port", type=int, default=None)
+    p_serve.add_argument("--require-auth", action="store_true")
+
+    sub.add_parser("start", help="Start daemon in background")
+    sub.add_parser("stop", help="Stop background daemon")
+    sub.add_parser("status", help="Check daemon status")
+
+    args = parser.parse_args()
+    cfg = load_config()
+    if args.cmd == "serve":
+        return serve_forever(host=args.host, port=args.port, require_auth=args.require_auth)
+    if args.cmd == "start":
+        print(json.dumps(start_daemon_background(cfg), indent=2))
+        return 0
+    if args.cmd == "stop":
+        print(json.dumps(stop_daemon_background(cfg), indent=2))
+        return 0
+    if args.cmd == "status":
+        up, info = is_daemon_running(cfg)
+        print(json.dumps({"running": up, "dashboard_url": cfg.daemon_base_url, **info}, indent=2))
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b1526"/>
+      <stop offset="100%" stop-color="#16253d"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="20" y1="20" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f3d082"/>
+      <stop offset="100%" stop-color="#c48f32"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="36" y1="36" x2="92" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+  <!-- Zen Enso ring -->
+  <path d="M98 42 A38 38 0 1 1 84 28" stroke="url(#gold)" stroke-width="7.5" stroke-linecap="round" fill="none"/>
+  <!-- Server stack inside Enso -->
+  <rect x="42" y="44" width="44" height="13" rx="4" fill="#102036" stroke="url(#sky)" stroke-width="2.5"/>
+  <circle cx="51" cy="50.5" r="2.3" fill="#34d399"/>
+  <rect x="59" y="49" width="20" height="3" rx="1.5" fill="#9aa9be"/>
+  <rect x="42" y="61" width="44" height="13" rx="4" fill="#102036" stroke="url(#sky)" stroke-width="2.5"/>
+  <circle cx="51" cy="67.5" r="2.3" fill="#38bdf8"/>
+  <rect x="59" y="66" width="20" height="3" rx="1.5" fill="#9aa9be"/>
+  <rect x="42" y="78" width="44" height="13" rx="4" fill="#102036" stroke="url(#gold)" stroke-width="2.5"/>
+  <circle cx="51" cy="84.5" r="2.3" fill="#d4a853"/>
+  <rect x="59" y="83" width="20" height="3" rx="1.5" fill="#9aa9be"/>
+  <!-- Keisaku stick accent crossing upper right -->
+  <line x1="84" y1="22" x2="108" y2="46" stroke="url(#gold)" stroke-width="5" stroke-linecap="round"/>
+</svg>

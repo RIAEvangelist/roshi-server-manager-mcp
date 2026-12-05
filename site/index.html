@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Roshi's Server Manager MCP — Local Control Plane &amp; Keisaku Guardian</title>
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <nav>
+    <a class="brand" href="index.html"><img src="assets/logo.png" alt="Logo" /> Roshi's Server Manager MCP</a>
+    <div class="links">
+      <a class="active" href="index.html">Overview</a>
+      <a href="security.html">Security &amp; Keisaku</a>
+      <a href="ecosystem.html">Ecosystem &amp; Install</a>
+      <a href="https://github.com/RIAEvangelist/roshi-server-manager-mcp">GitHub</a>
+    </div>
+  </nav>
+  <main>
+    <section class="hero">
+      <span class="pill">Cross-Platform · Windows · macOS · Linux · TWiN Ecosystem</span>
+      <h1>Local Server Manager, Hostname Router &amp; Keisaku Guardian</h1>
+      <p>Register servers with Zen-Cyber avatars &amp; blurbs, discover every open port (<code>local_only</code> / <code>intranet</code> / <code>exposed_internet</code>), route <code>roshi.&lt;service&gt;.local</code> hostnames, inspect live local vs internet traffic, and strike threats with Roshi's Keisaku.</p>
+    </section>
+    <section class="grid">
+      <article class="card"><h2>Server Cards &amp; Port Control</h2><p>14 generated Zen-Cyber preset avatars + custom upload/URL, start/stop/restart, health probes, log tailing, and collision-free port allocation.</p></article>
+      <article class="card"><h2>Real Exposure Discovery</h2><p>Classifies loopback vs LAN vs public internet exposure via NICs, UPnP IGD router port forwards, tunnels (<code>cloudflared</code>, <code>ngrok</code>, <code>tailscale funnel</code>, <code>ssh -R</code>), and OS firewalls.</p></article>
+      <article class="card"><h2>roshi.*.local Hostnames</h2><p>Built-in Host-header reverse proxy, OS hosts-file sync, and zero-admin <code>*.localhost</code> aliases for every Roshi MCP and local app.</p></article>
+      <article class="card"><h2>Roshi's Keisaku Watch</h2><p>Coalesced, escalating behavioral alerts with standalone desktop popups, OS toasts, Roshi Speech MCP audio, forensic snapshots, and Strike / Pass / Trust controls.</p></article>
+    </section>
+    <section class="card">
+      <h2>Quick Start</h2>
+      <pre>pip install roshi-server-manager-mcp
+roshi-servers dashboard   # launches http://127.0.0.1:8790/</pre>
+    </section>
+  </main>
+</body>
+</html>

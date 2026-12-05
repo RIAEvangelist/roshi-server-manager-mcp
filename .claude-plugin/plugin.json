@@ -1,0 +1,24 @@
+{
+  "name": "roshi-server-manager-mcp",
+  "version": "0.1.0",
+  "description": "Cross-platform local server & port manager with exposure detection (local / intranet / internet), roshi.*.local hostnames, server cards with Zen-Cyber avatars & blurbs, live network traffic breakdown, and Roshi's Keisaku desktop warning & remediation system.",
+  "author": {
+    "name": "RIAEvangelist (Roshi)",
+    "url": "https://github.com/RIAEvangelist"
+  },
+  "homepage": "https://riaevangelist.github.io/roshi-server-manager-mcp/",
+  "repository": "https://github.com/RIAEvangelist/roshi-server-manager-mcp",
+  "license": "MIT",
+  "keywords": [
+    "server-manager",
+    "port-scanner",
+    "network-monitor",
+    "security",
+    "keisaku",
+    "local-hostnames",
+    "mcp",
+    "local-first",
+    "twin"
+  ],
+  "mcpServers": "./.claude-plugin/mcp.json"
+}

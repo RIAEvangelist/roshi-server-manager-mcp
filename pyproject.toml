@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roshi-server-manager-mcp"
+version = "0.1.0"
+description = "Roshi's Server Manager MCP — cross-platform local server & port registry, exposure scanner (local vs intranet vs internet), live network traffic monitor, behavioral threat detector, always-on daemon + web dashboard, and Roshi's Keisaku desktop warning & remediation system."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10,<3.14"
+authors = [
+    { name = "RIAEvangelist (Roshi)" },
+]
+keywords = [
+    "server-manager",
+    "port-scanner",
+    "network-monitor",
+    "security",
+    "threat-detection",
+    "keisaku",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "cross-platform",
+    "antigravity",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Networking :: Monitoring",
+    "Topic :: Security",
+]
+dependencies = [
+    "mcp>=2.0.0",
+    "psutil>=5.9.0",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+roshi-server-manager-mcp = "server_manager_mcp.server:main"
+roshi-servers = "server_manager_mcp.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["server_manager_mcp*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

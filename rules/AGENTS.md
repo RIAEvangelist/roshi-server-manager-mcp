@@ -1,0 +1,7 @@
+# Roshi's Server Manager MCP Safety & Integrity Rules
+
+- **Never kill or firewall-block unmanaged processes silently**: When striking an offending process via Keisaku from an agent tool call, default to `dry_run=True` preview or wait for explicit user confirmation (or direct user click on Roshi's Keisaku popup/dashboard) before terminating processes or writing OS firewall rules.
+- **Always capture a forensic snapshot before terminating a flagged process**: Never destroy evidence of a suspected C2/beacon/malware/unauthorized listener; save the forensic snapshot under `~/RoshiServers/forensics/` before sending SIGTERM/SIGKILL.
+- **Be honest about security telemetry boundaries**: Roshi's Server Manager performs cross-platform user-space socket, process, exposure, cadence/beaconing, LOLBin, and IOC heuristic analysis. It is a server & network guardian, not a kernel-mode antivirus/EDR driver; always explain the exact observed evidence behind every alert.
+- **Keep private state and forensics outside source repositories**: Store SQLite state in `~/.roshi-server-manager-mcp/`, and uploaded server avatars & forensic snapshots in `~/RoshiServers/`.
+- **Protect daemon auth and secrets**: Bind the Supervisor Daemon to `127.0.0.1` by default; require Bearer token authentication (`ROSHI_SERVER_DAEMON_TOKEN`) if bound to a non-loopback interface, and never print tokens or server environment secrets into chat replies or logs.

@@ -43,6 +43,7 @@ def ensure_roshi_tls_certs(
     cfg: ServerManagerConfig,
     hostnames: list[str] | set[str],
     *,
+    extra_ips: list[str] | set[str] | None = None,
     force_regenerate_leaf: bool = False,
 ) -> dict[str, Any]:
     """Ensure the shared Roshi Local Root CA and multi-SAN leaf certificate exist and cover all hostnames."""
@@ -87,7 +88,18 @@ def ensure_roshi_tls_certs(
             if clean.endswith(".local"):
                 desired_dns.add(clean[: -len(".local")] + ".localhost")
 
+    desired_ips: list[str] = ["127.0.0.1", "::1"]
+    for raw_ip in extra_ips or []:
+        clean_ip = (raw_ip or "").strip().strip("[]").split("%", 1)[0]
+        try:
+            ipaddress.ip_address(clean_ip)
+        except ValueError:
+            continue
+        if clean_ip not in desired_ips:
+            desired_ips.append(clean_ip)
+
     sorted_dns = sorted(desired_dns)
+    sorted_meta_lines = [*sorted_dns, *(f"IP:{ip}" for ip in desired_ips)]
     lock_file = certs_dir / ".certgen.lock"
     acquired = False
     for _ in range(40):
@@ -113,7 +125,7 @@ def ensure_roshi_tls_certs(
             need_ca
             or force_regenerate_leaf
             or not (leaf_crt.exists() and leaf_key.exists())
-            or set(sorted_dns) != set(existing_sans)
+            or set(sorted_meta_lines) != set(existing_sans)
         )
 
         if need_ca or need_leaf:
@@ -123,9 +135,10 @@ def ensure_roshi_tls_certs(
                 leaf_crt=leaf_crt,
                 leaf_key=leaf_key,
                 dns_names=sorted_dns,
+                ip_names=desired_ips,
                 create_ca=need_ca,
             )
-            sans_meta.write_text("\n".join(sorted_dns) + "\n", encoding="utf-8")
+            sans_meta.write_text("\n".join(sorted_meta_lines) + "\n", encoding="utf-8")
     finally:
         if acquired:
             try:
@@ -139,7 +152,7 @@ def ensure_roshi_tls_certs(
         "leaf_cert_path": str(leaf_crt),
         "leaf_key_path": str(leaf_key),
         "dns_sans": sorted_dns,
-        "ip_sans": ["127.0.0.1", "::1"],
+        "ip_sans": desired_ips,
         "ca_common_name": CA_COMMON_NAME,
     }
 
@@ -151,6 +164,7 @@ def _generate_with_cryptography(
     leaf_crt: Path,
     leaf_key: Path,
     dns_names: list[str],
+    ip_names: list[str] | None = None,
     create_ca: bool,
 ) -> None:
     from cryptography import x509
@@ -216,8 +230,8 @@ def _generate_with_cryptography(
         ]
     )
     san_entries: list[x509.GeneralName] = [x509.DNSName(d) for d in dns_names]
-    san_entries.append(x509.IPAddress(ipaddress.ip_address("127.0.0.1")))
-    san_entries.append(x509.IPAddress(ipaddress.ip_address("::1")))
+    for ip_str in ip_names or ["127.0.0.1", "::1"]:
+        san_entries.append(x509.IPAddress(ipaddress.ip_address(ip_str)))
 
     srv_cert = (
         x509.CertificateBuilder()
@@ -262,8 +276,13 @@ def _generate_with_cryptography(
     )
 
 
-def build_ssl_context(cfg: ServerManagerConfig, hostnames: list[str] | set[str]) -> tuple[ssl.SSLContext, dict[str, Any]]:
-    info = ensure_roshi_tls_certs(cfg, hostnames)
+def build_ssl_context(
+    cfg: ServerManagerConfig,
+    hostnames: list[str] | set[str],
+    *,
+    extra_ips: list[str] | set[str] | None = None,
+) -> tuple[ssl.SSLContext, dict[str, Any]]:
+    info = ensure_roshi_tls_certs(cfg, hostnames, extra_ips=extra_ips)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(certfile=info["leaf_cert_path"], keyfile=info["leaf_key_path"])

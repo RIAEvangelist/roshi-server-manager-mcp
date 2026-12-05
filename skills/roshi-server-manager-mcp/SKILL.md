@@ -15,7 +15,13 @@ Cross-platform (Windows, macOS, Linux) control plane for managing registered ser
 ## 2. Server Registration, Avatars, Ports & Lifecycle
 
 - Call `register_server(...)` to register a server with a name, blurb, command/args, working directory, port(s), bind policy (`local_only` / `intranet` / `exposed_internet`), avatar preset/image/URL, health check URL, and auto-restart policy.
-- Call `list_servers()`, `start_server(server_id)`, `stop_server(server_id)`, `restart_server(server_id)`, `unregister_server(server_id)`, or `allocate_free_port(...)` to manage server lifecycle and prevent port collisions.
+- Call `list_servers()`, `control_server(server_id, action="start"|"stop"|"restart"|"health"|"logs"|"unregister")`, or `allocate_free_port(...)` to manage server lifecycle and prevent port collisions.
+
+## 2b. Central Local-Only / Intranet (LAN) Hosting Control Plane
+
+- All 11 canonical Roshi MCPs (`roshi.speech.local`, `roshi.models.local`, `roshi.board.local`, `roshi.recorder.local`, `roshi.signal.local`, `roshi.chat.local`, `roshi.messages.local`, `roshi.servers.local`, `roshi.transcription.local`, `roshi.onelegal.local`, `roshi.env.local`) default strictly to `local_only` and are blocked with HTTP `403` from non-loopback LAN clients until enabled.
+- Call `set_server_exposure(server_id, exposure="local_only"|"intranet", require_auth=True, dry_run=False)` (or CLI `roshi-servers exposure <server_id> <local_only|intranet>`) to toggle any server or canonical Roshi MCP between `local_only` and `intranet`, push `POST /api/v1/hosting` to sibling MCPs, update mDNS LAN resolution, and return safe Intranet Access Info (never leaks raw tokens).
+- Call `manage_hosting(action="status"|"enable_intranet"|"disable_intranet"|"rotate_token"|"start"|"stop")` (or CLI `roshi-servers hosting ...`) to manage Server Manager's own Local-Only / Intranet mode and `0600`-stored Bearer token.
 
 ## 3. Port Discovery & Exposure Audit
 

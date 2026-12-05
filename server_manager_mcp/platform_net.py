@@ -81,6 +81,102 @@ def classify_ip_scope(ip_str: str | None) -> str:
     return "internet"
 
 
+def is_loopback_ip(ip_str: str | None) -> bool:
+    """Return True if ip_str is a loopback address (127.0.0.0/8, ::1, ::ffff:127.x, localhost)."""
+    raw = (ip_str or "").strip()
+    if not raw:
+        return False
+    if raw.lower() == "localhost":
+        return True
+    clean = raw.strip("[]").split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_loopback)
+
+
+def is_private_lan_ip(ip_str: str | None) -> bool:
+    """Return True if ip_str is a private LAN / intranet address (RFC1918, CGNAT/Tailscale, link-local, IPv6 ULA/link-local)."""
+    raw = (ip_str or "").strip()
+    if not raw or raw in ("*", "0.0.0.0", "::", "[::]") or raw.lower() == "localhost":
+        return False
+    clean = raw.strip("[]").split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address):
+        lan_nets = (
+            ipaddress.ip_network("10.0.0.0/8"),
+            ipaddress.ip_network("172.16.0.0/12"),
+            ipaddress.ip_network("192.168.0.0/16"),
+            ipaddress.ip_network("169.254.0.0/16"),
+            ipaddress.ip_network("100.64.0.0/10"),  # CGNAT / Tailscale
+        )
+        return any(addr in net for net in lan_nets)
+    return bool(addr.is_link_local or addr in ipaddress.ip_network("fc00::/7"))
+
+
+def _detect_default_route_ipv4() -> str | None:
+    """Best-effort detection of the primary outbound private LAN IPv4 without sending packets."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("10.255.255.255", 1))
+        ip = sock.getsockname()[0]
+        if ip and is_private_lan_ip(ip):
+            return ip
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return None
+
+
+def get_lan_ipv4_addresses() -> list[str]:
+    """Return active private LAN IPv4 addresses on this host, ordered with the primary RFC1918 IP first."""
+    ifaces = get_local_interfaces()
+    ipv4_lan: list[str] = []
+    for ip in ifaces.get("lan_ips") or []:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if isinstance(addr, ipaddress.IPv4Address) and is_private_lan_ip(ip) and ip not in ipv4_lan:
+            ipv4_lan.append(ip)
+
+    primary = _detect_default_route_ipv4()
+    if primary and primary in ipv4_lan:
+        ipv4_lan.remove(primary)
+        ipv4_lan.insert(0, primary)
+    elif primary and primary not in ipv4_lan:
+        ipv4_lan.insert(0, primary)
+
+    # Prefer RFC1918 over link-local (169.254.x.x)
+    def _rank(ip: str) -> tuple[int, str]:
+        if primary and ip == primary:
+            return (0, ip)
+        if ip.startswith(("192.168.", "10.", "172.")):
+            return (1, ip)
+        if ip.startswith("100."):
+            return (2, ip)
+        return (3, ip)
+
+    return sorted(ipv4_lan, key=_rank)
+
+
+def get_primary_lan_ipv4() -> str | None:
+    """Return this machine's primary private LAN IPv4 address, or None if unavailable."""
+    ips = get_lan_ipv4_addresses()
+    return ips[0] if ips else None
+
+
 def get_local_interfaces() -> dict[str, Any]:
     """Return loopback, intranet/LAN, and any directly-assigned public IPs on this host."""
     loopback_ips: list[str] = []

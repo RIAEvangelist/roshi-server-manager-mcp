@@ -508,6 +508,384 @@ def test_unified_ecosystem_install_flow(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert again["status"] == "already_initialized"
 
 
+def test_all_eleven_canonical_roshi_hostnames_ports_and_tls_sans(tmp_path: Path) -> None:
+    from server_manager_mcp.hostnames import CANONICAL_ROSHI_HOSTNAMES, collect_hostname_routes
+    from server_manager_mcp.scanner import WELL_KNOWN_SERVICES
+    from server_manager_mcp.tls import ensure_roshi_tls_certs
+
+    expected = {
+        "roshi-speech-mcp": ("roshi.speech.local", 8765),
+        "roshi-model-manager-mcp": ("roshi.models.local", 8780),
+        "roshi-agent-board-mcp": ("roshi.board.local", 8785),
+        "roshi-recorder-mcp": ("roshi.recorder.local", 8786),
+        "roshi-signal-mcp": ("roshi.signal.local", 8787),
+        "roshi-google-chat-mcp": ("roshi.chat.local", 8788),
+        "roshi-google-messages-mcp": ("roshi.messages.local", 8789),
+        "roshi-server-manager-mcp": ("roshi.servers.local", 8790),
+        "roshi-transcription-mcp": ("roshi.transcription.local", 8791),
+        "roshi-one-legal-mcp": ("roshi.onelegal.local", 8794),
+        "roshi-environment-mcp": ("roshi.env.local", 8795),
+    }
+
+    cfg = _make_cfg(tmp_path)
+    db = ServerManagerDB(cfg.db_path)
+    routes = collect_hostname_routes(db, daemon_port=8790)
+    by_host = {r["hostname"]: r for r in routes}
+    cert_info = ensure_roshi_tls_certs(cfg, [r["hostname"] for r in routes])
+
+    for sid, (hostname, port) in expected.items():
+        assert CANONICAL_ROSHI_HOSTNAMES[sid] == hostname
+        assert hostname in by_host, f"Missing route for {hostname}"
+        assert by_host[hostname]["port"] == port
+        assert by_host[hostname]["url"] == f"https://{hostname}/"
+        assert by_host[hostname]["expected_exposure"] == "local_only"
+        assert port in WELL_KNOWN_SERVICES
+        assert hostname in cert_info["dns_sans"]
+        assert hostname.replace(".local", ".localhost") in cert_info["dns_sans"]
+
+
+def test_ip_helpers_and_mdns_lan_vs_loopback_resolution() -> None:
+    from server_manager_mcp.hostnames import MDNSResponder
+    from server_manager_mcp.platform_net import is_loopback_ip, is_private_lan_ip
+
+    assert is_loopback_ip("127.0.0.1") is True
+    assert is_loopback_ip("::1") is True
+    assert is_loopback_ip("::ffff:127.0.0.1") is True
+    assert is_loopback_ip("localhost") is True
+    assert is_loopback_ip("192.168.1.50") is False
+    assert is_loopback_ip("8.8.8.8") is False
+
+    assert is_private_lan_ip("192.168.1.50") is True
+    assert is_private_lan_ip("10.0.0.15") is True
+    assert is_private_lan_ip("172.20.4.2") is True
+    assert is_private_lan_ip("100.64.0.9") is True
+    assert is_private_lan_ip("::ffff:192.168.1.50") is True
+    assert is_private_lan_ip("127.0.0.1") is False
+    assert is_private_lan_ip("224.0.0.251") is False
+    assert is_private_lan_ip("8.8.8.8") is False
+
+    responder = MDNSResponder(
+        get_hostnames_fn=lambda: {"roshi.servers.local", "roshi.models.local", "roshi.speech.local"},
+        get_intranet_hostnames_fn=lambda: {"roshi.models.local"},
+        get_lan_ip_fn=lambda: "192.168.1.42",
+    )
+    # Loopback queries always receive 127.0.0.1 for known hostnames
+    assert responder.resolve_answer_ip("roshi.speech.local", "127.0.0.1") == "127.0.0.1"
+    assert responder.resolve_answer_ip("roshi.models.local", "::1") == "127.0.0.1"
+    assert responder.resolve_answer_ip("unknown.local", "127.0.0.1") is None
+
+    # LAN queries ONLY get an answer for intranet-enabled services, returning the machine's primary LAN IPv4
+    assert responder.resolve_answer_ip("roshi.speech.local", "192.168.1.99") is None
+    assert responder.resolve_answer_ip("roshi.models.local", "192.168.1.99") == "192.168.1.42"
+
+    # Public internet queries are never answered
+    assert responder.resolve_answer_ip("roshi.models.local", "8.8.8.8") is None
+
+
+def test_set_server_exposure_db_sync_and_token_redaction(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received_payloads: list[dict[str, object]] = []
+
+    class MockSiblingHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path == "/api/v1/hosting":
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8"))
+                received_payloads.append(payload)
+                resp = json.dumps(
+                    {
+                        "status": "ok",
+                        "mode": payload.get("mode"),
+                        "require_auth": payload.get("require_auth"),
+                        "daemon_token": "SUPER_SECRET_RAW_TOKEN_VALUE",
+                        "token_preview": "SUPE...ALUE",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockSiblingHandler)
+    mock_port = mock_srv.server_address[1]
+    t = threading.Thread(target=mock_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    t.start()
+
+    try:
+        cfg = _make_cfg(tmp_path)
+        db = ServerManagerDB(cfg.db_path)
+        sup = ServerSupervisor(cfg, db)
+
+        srv = sup.register_server(
+            {
+                "server_id": "mock-sibling-mcp",
+                "name": "Mock Sibling MCP",
+                "port": mock_port,
+                "local_hostname": "roshi.mock-sibling.local",
+                "bind_host": "127.0.0.1",
+                "expected_exposure": "local_only",
+            }
+        )
+        sid = srv["server_id"]
+
+        # 1. Dry-run previews without modifying DB or calling sibling
+        dry = sup.set_server_exposure(sid, "intranet", require_auth=True, dry_run=True)
+        assert dry["status"] == "dry_run"
+        assert dry["exposure"] == "intranet"
+        assert db.get_server(sid)["expected_exposure"] == "local_only"
+        assert len(received_payloads) == 0
+
+        # 2. Live toggle to intranet pushes POST /api/v1/hosting and strips any raw token from response
+        res = sup.set_server_exposure(sid, "intranet", require_auth=True, dry_run=False)
+        assert res["status"] == "ok"
+        assert res["exposure"] == "intranet"
+        assert res["bind_host"] == "0.0.0.0"
+        assert res["canonical_url"] == "https://roshi.mock-sibling.local/"
+        assert res["auth_required"] is True
+        assert res["remote_sync_result"]["synced"] is True
+        assert received_payloads[-1] == {"mode": "intranet", "require_auth": True}
+        assert "SUPER_SECRET_RAW_TOKEN_VALUE" not in json.dumps(res)
+        assert res["remote_sync_result"]["response"].get("token_preview") == "SUPE...ALUE"
+        assert all("127.0.0.1" not in u for u in res["intranet_urls"])
+        assert db.get_server(sid)["expected_exposure"] == "intranet"
+        assert db.get_server(sid)["bind_host"] == "0.0.0.0"
+
+        # 3. Toggle back to local_only
+        back = sup.set_server_exposure(sid, "local_only", dry_run=False)
+        assert back["exposure"] == "local_only"
+        assert back["bind_host"] == "127.0.0.1"
+        assert back["intranet_urls"] == []
+        assert db.get_server(sid)["expected_exposure"] == "local_only"
+
+        # 4. Managed server without /api/v1/hosting updates DB cleanly and flags restart_required
+        plain = sup.register_server(
+            {
+                "server_id": "plain-managed",
+                "name": "Plain Managed Server",
+                "port": 18995,
+                "command": sys.executable,
+                "managed": True,
+                "status": "running",
+                "local_hostname": "roshi.plain-managed.local",
+            }
+        )
+        plain_res = sup.set_server_exposure(plain["server_id"], "intranet", dry_run=False)
+        assert plain_res["exposure"] == "intranet"
+        assert plain_res["remote_sync_result"]["synced"] is False
+        assert plain_res["restart_required"] is True
+
+        # 5. Canonical Roshi sibling auto-registers if not yet in DB
+        auto_res = sup.set_server_exposure("roshi-recorder-mcp", "intranet", dry_run=False)
+        assert auto_res["server_id"] == "roshi-recorder-mcp"
+        assert auto_res["canonical_url"] == "https://roshi.recorder.local/"
+        assert db.get_server("roshi-recorder-mcp")["expected_exposure"] == "intranet"
+    finally:
+        mock_srv.shutdown()
+        mock_srv.server_close()
+
+
+def test_self_hosting_endpoints_and_lan_403_enforcement(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    # 1. Spin up a tiny upstream service representing a sibling Roshi MCP
+    class UpstreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            body = json.dumps(
+                {
+                    "upstream": "roshi-recorder-mcp",
+                    "xff": self.headers.get("X-Forwarded-For", ""),
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+    upstream_port = upstream.server_address[1]
+    t_up = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    t_up.start()
+
+    # 2. Spin up Server Manager daemon with a switchable simulated client IP for proxy enforcement testing
+    cfg = _make_cfg(tmp_path)
+    core = DaemonCore(cfg)
+    httpd = build_http_server(core, host="127.0.0.1", port=0)
+
+    simulated_client_ip = {"value": None}
+    orig_finish = httpd.finish_request
+
+    def _finish_with_sim_ip(request: object, client_address: tuple[str, int]) -> None:
+        sim = simulated_client_ip["value"]
+        addr = (sim, client_address[1]) if sim else client_address
+        orig_finish(request, addr)
+
+    httpd.finish_request = _finish_with_sim_ip  # type: ignore[method-assign]
+    port = httpd.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    t.start()
+
+    try:
+        with httpx.Client(timeout=10.0, trust_env=False) as client:
+            # A. Self hosting endpoints (GET / POST /api/v1/hosting) + token secret protection
+            h0 = client.get(f"{base}/api/v1/hosting")
+            assert h0.status_code == 200
+            assert h0.json()["mode"] == "local_only"
+            assert h0.json()["token_configured"] is False
+
+            h1 = client.post(f"{base}/api/v1/hosting", json={"mode": "intranet", "require_auth": True})
+            assert h1.status_code == 200
+            h1_json = h1.json()
+            assert h1_json["mode"] == "intranet"
+            assert h1_json["bind_host"] == "0.0.0.0"
+            assert h1_json["auth_required"] is True
+            assert h1_json["token_configured"] is True
+            assert h1_json["token_preview"]
+
+            # Verify token was persisted to settings.json and NEVER leaked in GET/POST/state responses
+            saved_settings = json.loads(cfg.settings_path.read_text(encoding="utf-8"))
+            raw_token = saved_settings["daemon_token"]
+            assert raw_token and raw_token.startswith("rsm_")
+            assert raw_token not in h1.text
+
+            h_get = client.get(f"{base}/api/v1/hosting")
+            assert h_get.status_code == 200
+            assert raw_token not in h_get.text
+
+            st_get = client.get(f"{base}/api/v1/state")
+            assert st_get.status_code == 200
+            assert raw_token not in st_get.text
+            assert st_get.json()["hosting"]["mode"] == "intranet"
+
+            # Rotate token cleanly without leaking
+            h_rot = client.post(f"{base}/api/v1/hosting", json={"rotate_token": True})
+            assert h_rot.status_code == 200
+            assert h_rot.json()["rotated"] is True
+            new_token = json.loads(cfg.settings_path.read_text(encoding="utf-8"))["daemon_token"]
+            assert new_token != raw_token
+            assert new_token not in h_rot.text
+
+            # Switch Server Manager back to local_only
+            h_back = client.post(f"{base}/api/v1/hosting", json={"mode": "local_only"})
+            assert h_back.status_code == 200
+            assert h_back.json()["mode"] == "local_only"
+            assert h_back.json()["bind_host"] == "127.0.0.1"
+
+            # B. Register upstream sibling as local_only
+            r_reg = client.post(
+                f"{base}/api/v1/servers",
+                json={
+                    "server_id": "roshi-recorder-mcp",
+                    "name": "Roshi Recorder",
+                    "port": upstream_port,
+                    "local_hostname": "roshi.recorder.local",
+                    "expected_exposure": "local_only",
+                },
+            )
+            assert r_reg.status_code == 200
+
+            # Loopback client proxies cleanly to local_only route
+            r_local_ok = client.get(f"{base}/ping", headers={"Host": "roshi.recorder.local", "Connection": "close"})
+            assert r_local_ok.status_code == 200
+            assert r_local_ok.json()["upstream"] == "roshi-recorder-mcp"
+
+            # Non-loopback private LAN client is BLOCKED with 403 on local_only route
+            simulated_client_ip["value"] = "192.168.1.55"
+            with httpx.Client(timeout=10.0, trust_env=False) as lan_client:
+                r_lan_blocked = lan_client.get(
+                    f"{base}/ping",
+                    headers={"Host": "roshi.recorder.local", "Connection": "close"},
+                )
+            assert r_lan_blocked.status_code == 403
+            assert r_lan_blocked.json()["error"] == (
+                "Service is configured for Local Only access. Enable Intranet access in its dashboard or Roshi Server Manager."
+            )
+
+            # Reset to loopback, toggle server exposure to intranet via HTTP endpoint
+            simulated_client_ip["value"] = None
+            r_exp = client.post(
+                f"{base}/api/v1/servers/roshi-recorder-mcp/exposure",
+                json={"exposure": "intranet", "require_auth": True},
+                headers={"Connection": "close"},
+            )
+            assert r_exp.status_code == 200
+            assert r_exp.json()["exposure"] == "intranet"
+
+            # Now private LAN client succeeds through reverse proxy!
+            simulated_client_ip["value"] = "192.168.1.55"
+            with httpx.Client(timeout=10.0, trust_env=False) as lan_client:
+                r_lan_ok = lan_client.get(
+                    f"{base}/ping",
+                    headers={"Host": "roshi.recorder.local", "Connection": "close"},
+                )
+            assert r_lan_ok.status_code == 200
+            assert r_lan_ok.json()["upstream"] == "roshi-recorder-mcp"
+            assert r_lan_ok.json()["xff"] == "192.168.1.55"
+
+            # Public internet client is STILL blocked with 403 even when intranet is enabled
+            simulated_client_ip["value"] = "8.8.8.8"
+            with httpx.Client(timeout=10.0, trust_env=False) as pub_client:
+                r_pub_blocked = pub_client.get(
+                    f"{base}/ping",
+                    headers={"Host": "roshi.recorder.local", "Connection": "close"},
+                )
+            assert r_pub_blocked.status_code == 403
+
+            # Server Manager's own API enforces 403 when local_only and 401/200 Bearer auth when intranet
+            simulated_client_ip["value"] = "192.168.1.55"
+            with httpx.Client(timeout=10.0, trust_env=False) as lan_client:
+                r_self_lan_403 = lan_client.get(f"{base}/api/v1/hosting", headers={"Connection": "close"})
+            assert r_self_lan_403.status_code == 403
+
+            simulated_client_ip["value"] = None
+            client.post(f"{base}/api/v1/hosting", json={"mode": "intranet", "require_auth": True})
+            active_tok = json.loads(cfg.settings_path.read_text(encoding="utf-8"))["daemon_token"]
+
+            simulated_client_ip["value"] = "192.168.1.55"
+            with httpx.Client(timeout=10.0, trust_env=False) as lan_client:
+                r_self_lan_401 = lan_client.get(f"{base}/api/v1/hosting", headers={"Connection": "close"})
+                assert r_self_lan_401.status_code == 401
+                r_self_lan_200 = lan_client.get(
+                    f"{base}/api/v1/hosting",
+                    headers={"Authorization": f"Bearer {active_tok}", "Connection": "close"},
+                )
+                assert r_self_lan_200.status_code == 200
+                assert r_self_lan_200.json()["mode"] == "intranet"
+                assert active_tok not in r_self_lan_200.text
+
+            # C. Dashboard HTML includes Intranet controls & zero raw 127.0.0.1:87xx URLs
+            simulated_client_ip["value"] = None
+            r_dash = client.get(f"{base}/")
+            assert r_dash.status_code == 200
+            assert "Server Manager Hosting &amp; Intranet Access" in r_dash.text
+            assert "Intranet Access Info" in r_dash.text
+            assert "Enable Intranet" in r_dash.text
+            assert "/exposure" in r_dash.text
+            assert "http://127.0.0.1:87" not in r_dash.text
+            assert "http://localhost:87" not in r_dash.text
+    finally:
+        core.stop_monitor()
+        httpd.shutdown()
+        httpd.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+
 
 
 

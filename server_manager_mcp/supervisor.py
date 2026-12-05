@@ -18,8 +18,51 @@ import psutil
 from .avatars import auto_match_avatar, resolve_avatar_url
 from .config import ServerManagerConfig
 from .db import ServerManagerDB
-from .hostnames import localhost_alias_for, normalize_local_hostname
+from .hostnames import CANONICAL_ROSHI_SIBLINGS, localhost_alias_for, normalize_local_hostname
+from .platform_net import get_lan_ipv4_addresses
 from .tls import build_client_ssl_context
+
+_SENSITIVE_KEYS = frozenset(
+    {
+        "token",
+        "daemon_token",
+        "raw_token",
+        "bearer_token",
+        "access_token",
+        "refresh_token",
+        "secret",
+        "api_key",
+        "password",
+        "authorization",
+    }
+)
+
+
+def _sanitize_remote_payload(obj: Any) -> Any:
+    """Recursively strip any secret/token fields from a sibling MCP response before returning it."""
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in _SENSITIVE_KEYS or (kl.endswith("_token") and kl != "rotate_token"):
+                continue
+            cleaned[k] = _sanitize_remote_payload(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [_sanitize_remote_payload(x) for x in obj]
+    return obj
+
+
+def _build_intranet_urls(hostname: str, port: int | None, lan_ips: list[str]) -> list[str]:
+    urls: list[str] = []
+    if hostname:
+        urls.append(f"https://{hostname}/")
+    for ip in lan_ips:
+        if port:
+            urls.append(f"http://{ip}:{int(port)}/")
+        else:
+            urls.append(f"https://{ip}/")
+    return urls
 
 
 class ServerSupervisor:
@@ -32,7 +75,12 @@ class ServerSupervisor:
         self._procs: dict[str, subprocess.Popen[Any]] = {}
         self._log_handles: dict[str, Any] = {}
 
-    def _enrich_server(self, srv: dict[str, Any], live_listeners: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def _enrich_server(
+        self,
+        srv: dict[str, Any],
+        live_listeners: list[dict[str, Any]] | None = None,
+        lan_ips: list[str] | None = None,
+    ) -> dict[str, Any]:
         item = dict(srv)
         item["avatar_url"] = resolve_avatar_url(item.get("avatar_kind", "preset"), item.get("avatar_value", "zen-lantern"))
         hn = normalize_local_hostname(item.get("local_hostname"), item.get("name", ""))
@@ -46,6 +94,14 @@ class ServerSupervisor:
             item["hostname_url"] = ""
             item["proxy_url"] = ""
             item["zero_config_url"] = ""
+        resolved_lan_ips = lan_ips if lan_ips is not None else get_lan_ipv4_addresses()
+        item["primary_lan_ip"] = resolved_lan_ips[0] if resolved_lan_ips else None
+        if item.get("expected_exposure") in ("intranet", "exposed_internet"):
+            item["intranet_urls"] = _build_intranet_urls(hn, item.get("port"), resolved_lan_ips)
+            item["auth_required"] = True
+        else:
+            item["intranet_urls"] = []
+            item["auth_required"] = False
 
         # Determine live running state
         pid = item.get("pid")
@@ -94,11 +150,245 @@ class ServerSupervisor:
         return item
 
     def list_servers(self, live_listeners: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-        return [self._enrich_server(s, live_listeners) for s in self.db.list_servers()]
+        lan_ips = get_lan_ipv4_addresses()
+        return [self._enrich_server(s, live_listeners, lan_ips=lan_ips) for s in self.db.list_servers()]
 
     def get_server(self, server_id: str, live_listeners: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
         srv = self.db.get_server(server_id)
         return self._enrich_server(srv, live_listeners) if srv else None
+
+    def set_server_exposure(
+        self,
+        server_id: str,
+        exposure: str = "local_only",
+        *,
+        require_auth: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Toggle a server between 'local_only' and 'intranet', persisting to DB and syncing sibling /api/v1/hosting."""
+        raw_exp = (exposure or "").strip().lower()
+        if raw_exp in ("local", "local_only", "loopback"):
+            target_exposure = "local_only"
+        elif raw_exp in ("intranet", "lan"):
+            target_exposure = "intranet"
+        else:
+            raise ValueError("Invalid exposure mode. Expected 'local_only' or 'intranet'.")
+
+        with self._lock:
+            srv = self.db.get_server(server_id, include_env_values=True)
+            auto_created = False
+            if not srv:
+                # Allow controlling any of the canonical sibling Roshi MCPs even before manual registration
+                sibling = next(
+                    (
+                        s
+                        for s in CANONICAL_ROSHI_SIBLINGS
+                        if s[0] == server_id or s[2].lower() == server_id.strip().lower()
+                    ),
+                    None,
+                )
+                if not sibling:
+                    raise KeyError(f"Server '{server_id}' not found.")
+                sid, sname, shost, sport = sibling
+                preview_srv: dict[str, Any] = {
+                    "server_id": sid,
+                    "name": sname,
+                    "blurb": f"Canonical Roshi ecosystem service ({shost})",
+                    "category": "mcp",
+                    "port": sport,
+                    "local_hostname": shost,
+                    "bind_host": "127.0.0.1",
+                    "expected_exposure": "local_only",
+                    "managed": False,
+                    "status": "stopped",
+                }
+                if dry_run:
+                    srv = preview_srv
+                else:
+                    srv = self.register_server({**preview_srv, "allow_port_conflict": True})
+                    auto_created = True
+
+            actual_id = srv["server_id"]
+            previous_exposure = srv.get("expected_exposure") or "local_only"
+            new_bind_host = "0.0.0.0" if target_exposure == "intranet" else "127.0.0.1"
+            hostname = normalize_local_hostname(srv.get("local_hostname"), srv.get("name", ""))
+            port = srv.get("port")
+            canonical_url = f"https://{hostname}/" if hostname else ""
+            lan_ips = get_lan_ipv4_addresses()
+            primary_lan_ip = lan_ips[0] if lan_ips else None
+            intranet_urls = _build_intranet_urls(hostname, port, lan_ips) if target_exposure == "intranet" else []
+            auth_required = bool(require_auth) if target_exposure == "intranet" else False
+
+            if target_exposure == "intranet":
+                lan_hint = intranet_urls[0] if intranet_urls else (canonical_url or f"http://{primary_lan_ip or '<lan-ip>'}:{port or 80}/")
+                ip_hint = f"http://{primary_lan_ip}:{int(port)}/" if (primary_lan_ip and port) else (f"https://{primary_lan_ip}/" if primary_lan_ip else "")
+                connect_instructions = (
+                    f"Intranet (LAN) access enabled for '{srv['name']}'. "
+                    f"From another device on the same private LAN, connect via {lan_hint}"
+                    + (f" (or {ip_hint})" if ip_hint and ip_hint != lan_hint else "")
+                    + ". "
+                    + (
+                        "Send 'Authorization: Bearer <token>' (stored in the service's local config with 0600 permissions). "
+                        if auth_required
+                        else ""
+                    )
+                    + "For trusted HTTPS on LAN devices, install the Roshi Local Root CA from https://roshi.servers.local/api/v1/tls/ca.crt."
+                )
+            else:
+                connect_instructions = (
+                    f"Local Only mode active for '{srv['name']}'. "
+                    f"Accessible only from this computer at {canonical_url or 'loopback'}. "
+                    "Requests from other LAN devices are blocked with HTTP 403."
+                )
+
+            if dry_run:
+                return {
+                    "status": "dry_run",
+                    "server_id": actual_id,
+                    "name": srv["name"],
+                    "exposure": target_exposure,
+                    "previous_exposure": previous_exposure,
+                    "bind_host": new_bind_host,
+                    "local_hostname": hostname,
+                    "port": port,
+                    "canonical_url": canonical_url,
+                    "lan_ips": lan_ips,
+                    "primary_lan_ip": primary_lan_ip,
+                    "intranet_urls": intranet_urls,
+                    "auth_required": auth_required,
+                    "restart_required": False,
+                    "remote_sync_result": {
+                        "synced": False,
+                        "status": "dry_run",
+                        "would_post": f"https://{hostname}/api/v1/hosting" if hostname else "",
+                        "payload": {"mode": target_exposure, "require_auth": bool(require_auth)},
+                    },
+                    "connect_instructions": connect_instructions,
+                }
+
+            updated = self.db.upsert_server(
+                {
+                    "server_id": actual_id,
+                    "expected_exposure": target_exposure,
+                    "bind_host": new_bind_host,
+                }
+            )
+            self.db.add_event(
+                "server_exposure_changed",
+                f"Changed exposure for '{srv['name']}' from {previous_exposure} to {target_exposure} (bind_host={new_bind_host})",
+                severity="warn" if target_exposure == "intranet" else "info",
+                payload={
+                    "server_id": actual_id,
+                    "previous_exposure": previous_exposure,
+                    "exposure": target_exposure,
+                    "bind_host": new_bind_host,
+                    "require_auth": auth_required,
+                },
+            )
+
+        # Attempt to push POST /api/v1/hosting to the sibling service (outside DB lock)
+        remote_sync_result = self._push_remote_hosting_mode(
+            hostname=hostname,
+            port=port,
+            mode=target_exposure,
+            require_auth=bool(require_auth),
+            managed=bool(srv.get("managed")),
+            is_running=bool(srv.get("status") == "running" or (srv.get("pid") and psutil.pid_exists(int(srv["pid"])))),
+        )
+        restart_required = bool(remote_sync_result.get("restart_required", False))
+        enriched = self._enrich_server(updated, lan_ips=lan_ips)
+        return {
+            "status": "ok",
+            "server_id": actual_id,
+            "name": enriched["name"],
+            "auto_registered": auto_created,
+            "exposure": target_exposure,
+            "previous_exposure": previous_exposure,
+            "bind_host": new_bind_host,
+            "local_hostname": hostname,
+            "port": port,
+            "canonical_url": canonical_url,
+            "lan_ips": lan_ips,
+            "primary_lan_ip": primary_lan_ip,
+            "intranet_urls": intranet_urls,
+            "auth_required": auth_required,
+            "restart_required": restart_required,
+            "remote_sync_result": remote_sync_result,
+            "connect_instructions": connect_instructions,
+            "server": enriched,
+        }
+
+    def _push_remote_hosting_mode(
+        self,
+        *,
+        hostname: str,
+        port: int | None,
+        mode: str,
+        require_auth: bool,
+        managed: bool,
+        is_running: bool,
+    ) -> dict[str, Any]:
+        """Push POST /api/v1/hosting via canonical HTTPS hostname with silent loopback fallback."""
+        candidates: list[tuple[str, str]] = []
+        if hostname:
+            candidates.append(("https_hostname", f"https://{hostname}/api/v1/hosting"))
+        if port:
+            candidates.append(("loopback_fallback", f"http://127.0.0.1:{int(port)}/api/v1/hosting"))
+
+        if not candidates:
+            return {
+                "synced": False,
+                "status": "no_endpoint",
+                "restart_required": bool(managed and is_running),
+                "detail": "Server has no hostname or port configured for /api/v1/hosting sync.",
+            }
+
+        payload = {"mode": mode, "require_auth": bool(require_auth)}
+        verify = build_client_ssl_context(self.cfg)
+        last_error = ""
+        for via, url in candidates:
+            try:
+                with httpx.Client(timeout=3.5, trust_env=False, verify=verify) as client:
+                    resp = client.post(url, json=payload)
+                if 200 <= resp.status_code < 300:
+                    try:
+                        parsed = _sanitize_remote_payload(resp.json())
+                    except Exception:
+                        parsed = {}
+                    return {
+                        "synced": True,
+                        "status": "synced",
+                        "via": via,
+                        "status_code": resp.status_code,
+                        "restart_required": False,
+                        "response": parsed,
+                    }
+                if resp.status_code in (404, 405, 501):
+                    return {
+                        "synced": False,
+                        "status": "endpoint_not_supported",
+                        "via": via,
+                        "status_code": resp.status_code,
+                        "restart_required": bool(managed and is_running),
+                        "detail": (
+                            "Target server does not expose /api/v1/hosting; DB exposure policy updated."
+                            + (" Restart managed server to apply new bind_host." if (managed and is_running) else "")
+                        ),
+                    }
+                last_error = f"HTTP {resp.status_code}"
+            except Exception as exc:
+                last_error = str(exc)
+                continue
+
+        return {
+            "synced": False,
+            "status": "unreachable",
+            "restart_required": bool(managed and is_running),
+            "detail": (
+                f"Could not reach /api/v1/hosting ({last_error or 'offline'}); DB exposure policy updated."
+                + (" Restart managed server to apply new bind_host." if (managed and is_running) else "")
+            ),
+        }
 
     def is_port_free(self, port: int, host: str = "127.0.0.1") -> bool:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

@@ -45,6 +45,19 @@ def main() -> int:
     p_d = sub.add_parser("daemon", help="Control always-on background daemon")
     p_d.add_argument("action", choices=["start", "stop", "status", "restart", "install-autostart", "remove-autostart"])
 
+    p_host = sub.add_parser("hosting", help="Manage Server Manager Local-Only / Intranet (LAN) hosting & Bearer auth")
+    p_host.add_argument(
+        "action",
+        choices=["status", "enable-intranet", "disable-intranet", "start", "stop", "rotate-token"],
+    )
+    p_host.add_argument("--no-auth", action="store_true", help="Disable Bearer auth (not recommended for intranet)")
+
+    p_exp = sub.add_parser("exposure", help="Toggle exposure policy (local_only | intranet) for a server or Roshi MCP")
+    p_exp.add_argument("server_id", help="Server ID or canonical Roshi MCP ID (e.g., roshi-model-manager-mcp)")
+    p_exp.add_argument("exposure", choices=["local_only", "intranet"])
+    p_exp.add_argument("--no-auth", action="store_true", help="Do not request Bearer auth on sibling sync")
+    p_exp.add_argument("--dry-run", action="store_true", help="Preview changes without modifying state")
+
     sub.add_parser("scan", help="Scan open ports and running servers with exposure classification")
     p_tr = sub.add_parser("traffic", help="Show live local vs intranet vs internet traffic")
     p_tr.add_argument("--scope", default="all", choices=["all", "local", "intranet", "internet"])
@@ -137,6 +150,34 @@ def main() -> int:
             print(json.dumps(install_os_autostart(cfg), indent=2))
         elif args.action == "remove-autostart":
             print(json.dumps(remove_os_autostart(), indent=2))
+        return 0
+    if args.cmd == "hosting":
+        act = args.action
+        if act == "start":
+            print(json.dumps(start_daemon_background(cfg), indent=2))
+        elif act == "stop":
+            print(json.dumps(stop_daemon_background(cfg), indent=2))
+        elif act == "status":
+            print(json.dumps(client.get_hosting(), indent=2))
+        elif act == "enable-intranet":
+            print(json.dumps(client.set_hosting(mode="intranet", require_auth=not args.no_auth), indent=2))
+        elif act == "disable-intranet":
+            print(json.dumps(client.set_hosting(mode="local_only"), indent=2))
+        elif act == "rotate-token":
+            print(json.dumps(client.set_hosting(rotate_token=True), indent=2))
+        return 0
+    if args.cmd == "exposure":
+        print(
+            json.dumps(
+                client.set_server_exposure(
+                    args.server_id,
+                    args.exposure,
+                    require_auth=not args.no_auth,
+                    dry_run=args.dry_run,
+                ),
+                indent=2,
+            )
+        )
         return 0
     if args.cmd == "scan":
         print(json.dumps(client.post("/api/v1/scan", {"force_refresh": True}), indent=2))

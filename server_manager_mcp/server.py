@@ -77,6 +77,51 @@ def manage_daemon(action: str = "status", dry_run: bool = False) -> str:
 
 
 @mcp.tool()
+def manage_hosting(action: str = "status", require_auth: bool = True) -> str:
+    """Manage Server Manager's own Local-Only / Intranet (LAN) hosting and Bearer authentication.
+
+    Actions: status, enable_intranet, disable_intranet, start, stop, rotate_token.
+    """
+    cfg = load_config()
+    act = (action or "status").strip().lower().replace("-", "_")
+    if act == "start":
+        return _fmt(start_daemon_background(cfg))
+    if act == "stop":
+        return _fmt(stop_daemon_background(cfg))
+    if act == "status":
+        return _fmt(_client().get_hosting())
+    if act == "enable_intranet":
+        return _fmt(_client().set_hosting(mode="intranet", require_auth=require_auth))
+    if act == "disable_intranet":
+        return _fmt(_client().set_hosting(mode="local_only"))
+    if act == "rotate_token":
+        return _fmt(_client().set_hosting(rotate_token=True))
+    return _fmt({"status": "error", "error": f"Unknown hosting action '{action}'."})
+
+
+@mcp.tool()
+def set_server_exposure(
+    server_id: str,
+    exposure: str = "local_only",
+    require_auth: bool = True,
+    dry_run: bool = False,
+) -> str:
+    """Toggle any registered server or canonical Roshi MCP between 'local_only' and 'intranet' (LAN).
+
+    Updates Server Manager's exposure policy, LAN reverse-proxy allowlist, and mDNS answers,
+    and pushes POST /api/v1/hosting to sibling Roshi MCPs so Bearer auth is enabled automatically.
+    """
+    return _fmt(
+        _client().set_server_exposure(
+            server_id=server_id,
+            exposure=exposure,
+            require_auth=require_auth,
+            dry_run=dry_run,
+        )
+    )
+
+
+@mcp.tool()
 def list_servers() -> str:
     """List all registered servers with their avatars, blurbs, status, ports, and live network exposure."""
     return _fmt(_client().get("/api/v1/servers"))

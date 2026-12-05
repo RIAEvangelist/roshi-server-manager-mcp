@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,8 +16,28 @@ CANONICAL_DAEMON_URL = "https://roshi.servers.local"
 CANONICAL_DASHBOARD_URL = "https://roshi.servers.local/"
 
 EXPOSURE_LEVELS = ("local_only", "intranet", "exposed_internet")
+HOSTING_MODES = ("local_only", "intranet")
 TRAFFIC_SCOPES = ("local", "intranet", "internet")
 ALERT_SEVERITIES = ("low", "medium", "high", "critical")
+
+
+def mask_token(token: str | None) -> str:
+    """Return a non-secret masked preview of a Bearer token (never leaks the raw secret)."""
+    raw = (token or "").strip()
+    if not raw:
+        return ""
+    if len(raw) <= 8:
+        return "***"
+    return f"{raw[:4]}...{raw[-4:]}"
+
+
+def _restrict_secret_file_permissions(path: Path) -> None:
+    """Enforce owner-only 0600 permissions on secret-bearing config files where supported."""
+    if sys.platform != "win32":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
 
 @dataclass
@@ -25,6 +47,8 @@ class ServerManagerConfig:
     daemon_host: str = DEFAULT_DAEMON_HOST
     daemon_port: int = DEFAULT_DAEMON_PORT
     daemon_token: str | None = None
+    hosting_mode: str = "local_only"  # local_only | intranet
+    require_auth: bool = False
     scan_interval_sec: float = 4.0
     popup_alerts_enabled: bool = True
     popup_mode: str = "standalone_browser"  # standalone_browser | tkinter | both | dashboard_only
@@ -105,7 +129,11 @@ class ServerManagerConfig:
             "daemon_port": self.daemon_port,
             "daemon_base_url": self.daemon_base_url,
             "dashboard_url": self.dashboard_url,
+            "hosting_mode": self.hosting_mode,
+            "require_auth": bool(self.require_auth),
             "daemon_auth_enabled": bool(self.daemon_token),
+            "token_configured": bool(self.daemon_token),
+            "token_preview": mask_token(self.daemon_token),
             "scan_interval_sec": self.scan_interval_sec,
             "popup_alerts_enabled": self.popup_alerts_enabled,
             "popup_mode": self.popup_mode,
@@ -143,6 +171,9 @@ def load_config() -> ServerManagerConfig:
                 for key in (
                     "daemon_host",
                     "daemon_port",
+                    "daemon_token",
+                    "hosting_mode",
+                    "require_auth",
                     "scan_interval_sec",
                     "popup_alerts_enabled",
                     "popup_mode",
@@ -180,7 +211,54 @@ def load_config() -> ServerManagerConfig:
 
     if cfg.speech_daemon_url.rstrip("/") in ("http://127.0.0.1:8765", "http://localhost:8765"):
         cfg.speech_daemon_url = "https://roshi.speech.local"
+    if cfg.hosting_mode not in HOSTING_MODES:
+        cfg.hosting_mode = "intranet" if cfg.daemon_host not in ("127.0.0.1", "localhost", "::1", "") else "local_only"
 
+    return cfg
+
+
+def ensure_daemon_token(cfg: ServerManagerConfig, *, rotate: bool = False) -> str:
+    """Ensure a high-entropy Bearer token exists in cfg and settings.json (0600 perms)."""
+    if rotate or not cfg.daemon_token:
+        cfg.daemon_token = f"rsm_{secrets.token_urlsafe(32)}"
+        save_hosting_settings(cfg, daemon_token=cfg.daemon_token)
+    return cfg.daemon_token
+
+
+def save_hosting_settings(
+    cfg: ServerManagerConfig,
+    *,
+    hosting_mode: str | None = None,
+    daemon_host: str | None = None,
+    require_auth: bool | None = None,
+    daemon_token: str | None = None,
+) -> ServerManagerConfig:
+    """Persist hosting mode, bind host, auth requirement, and token into settings.json with 0600 permissions."""
+    current: dict[str, Any] = {}
+    if cfg.settings_path.exists():
+        try:
+            loaded = json.loads(cfg.settings_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                current = loaded
+        except Exception:
+            current = {}
+
+    if hosting_mode is not None:
+        cfg.hosting_mode = hosting_mode
+        current["hosting_mode"] = hosting_mode
+    if daemon_host is not None:
+        cfg.daemon_host = daemon_host
+        current["daemon_host"] = daemon_host
+    if require_auth is not None:
+        cfg.require_auth = bool(require_auth)
+        current["require_auth"] = bool(require_auth)
+    if daemon_token is not None:
+        cfg.daemon_token = daemon_token
+        current["daemon_token"] = daemon_token
+
+    cfg.ensure_dirs()
+    cfg.settings_path.write_text(json.dumps(current, indent=2), encoding="utf-8")
+    _restrict_secret_file_permissions(cfg.settings_path)
     return cfg
 
 
@@ -224,6 +302,8 @@ def save_settings(cfg: ServerManagerConfig, updates: dict[str, Any]) -> ServerMa
 
     cfg.ensure_dirs()
     cfg.settings_path.write_text(json.dumps(current, indent=2), encoding="utf-8")
+    if "daemon_token" in current:
+        _restrict_secret_file_permissions(cfg.settings_path)
     if cfg.speech_daemon_url.rstrip("/") in ("http://127.0.0.1:8765", "http://localhost:8765"):
         cfg.speech_daemon_url = "https://roshi.speech.local"
 

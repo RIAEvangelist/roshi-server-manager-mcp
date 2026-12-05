@@ -12,26 +12,40 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .db import ServerManagerDB
-from .platform_net import is_admin_or_root
+from .platform_net import get_primary_lan_ipv4, is_admin_or_root, is_loopback_ip, is_private_lan_ip
 
 MANAGED_START = "# >>> ROSHI SERVER MANAGER HOSTNAMES >>>"
 MANAGED_END = "# <<< ROSHI SERVER MANAGER HOSTNAMES <<<"
 
-# Canonical local hostnames for the Roshi / TWiN MCP ecosystem
+# Canonical local hostnames for all 11 Roshi / TWiN MCPs
 CANONICAL_ROSHI_HOSTNAMES: dict[str, str] = {
-    "roshi-server-manager-mcp": "roshi.servers.local",
-    "roshi-model-manager-mcp": "roshi.models.local",
     "roshi-speech-mcp": "roshi.speech.local",
+    "roshi-model-manager-mcp": "roshi.models.local",
+    "roshi-agent-board-mcp": "roshi.board.local",
     "roshi-recorder-mcp": "roshi.recorder.local",
     "roshi-signal-mcp": "roshi.signal.local",
     "roshi-google-chat-mcp": "roshi.chat.local",
     "roshi-google-messages-mcp": "roshi.messages.local",
+    "roshi-server-manager-mcp": "roshi.servers.local",
     "roshi-transcription-mcp": "roshi.transcription.local",
     "roshi-diarization-mcp": "roshi.diarization.local",
-    "roshi-agent-board-mcp": "roshi.board.local",
-    "roshi-environment-mcp": "roshi.env.local",
     "roshi-one-legal-mcp": "roshi.onelegal.local",
+    "roshi-environment-mcp": "roshi.env.local",
 }
+
+# Canonical sibling Roshi MCP daemons (server_id, display_name, hostname, default_port)
+CANONICAL_ROSHI_SIBLINGS: tuple[tuple[str, str, str, int], ...] = (
+    ("roshi-speech-mcp", "Roshi's Speech MCP", "roshi.speech.local", 8765),
+    ("roshi-model-manager-mcp", "Roshi's Model Manager", "roshi.models.local", 8780),
+    ("roshi-agent-board-mcp", "Roshi's Agent Board", "roshi.board.local", 8785),
+    ("roshi-recorder-mcp", "Roshi's Recorder MCP", "roshi.recorder.local", 8786),
+    ("roshi-signal-mcp", "Roshi's Signal MCP", "roshi.signal.local", 8787),
+    ("roshi-google-chat-mcp", "Roshi's Google Chat MCP", "roshi.chat.local", 8788),
+    ("roshi-google-messages-mcp", "Roshi's Google Messages MCP", "roshi.messages.local", 8789),
+    ("roshi-transcription-mcp", "Roshi's Transcription MCP", "roshi.transcription.local", 8791),
+    ("roshi-one-legal-mcp", "Roshi's One Legal MCP", "roshi.onelegal.local", 8794),
+    ("roshi-environment-mcp", "Roshi's Environment Manager", "roshi.env.local", 8795),
+)
 
 
 def get_hosts_file_path() -> Path:
@@ -78,17 +92,23 @@ def localhost_alias_for(hostname: str) -> str:
     return f"{h}.localhost"
 
 
-def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790, port_80_active: bool = False) -> list[dict[str, Any]]:
-    """Return all registered local hostname routes (including Server Manager & canonical Roshi services)."""
+def collect_hostname_routes(
+    db: ServerManagerDB,
+    daemon_port: int = 8790,
+    port_80_active: bool = False,
+    self_exposure: str = "local_only",
+) -> list[dict[str, Any]]:
+    """Return all registered local hostname routes (including Server Manager & all 10 sibling Roshi services)."""
     _ = port_80_active  # canonical route URLs always use https://<hostname>/
     routes: list[dict[str, Any]] = [
         {
-            "server_id": "roshi-server-manager",
+            "server_id": "roshi-server-manager-mcp",
             "name": "Roshi's Server Manager",
             "hostname": "roshi.servers.local",
             "localhost_alias": "roshi.servers.localhost",
             "target_host": "127.0.0.1",
             "port": int(daemon_port),
+            "expected_exposure": self_exposure or "local_only",
             "url": "https://roshi.servers.local/",
             "zero_config_url": "https://roshi.servers.localhost/",
             "builtin": True,
@@ -111,6 +131,7 @@ def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790, port_8
                 if (srv.get("bind_host") in ("", "0.0.0.0", "::", "*", "localhost", "127.0.0.1"))
                 else srv["bind_host"],
                 "port": int(port) if port else None,
+                "expected_exposure": srv.get("expected_exposure") or "local_only",
                 "url": f"https://{hn}/" if port else "",
                 "direct_url": f"https://{hn}/" if port else "",
                 "zero_config_url": f"https://{localhost_alias_for(hn)}/" if port else "",
@@ -118,16 +139,9 @@ def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790, port_8
             }
         )
 
-    # Also provide built-in fallback routes for well-known sibling Roshi local daemons
-    # so https://roshi.models.local/, https://roshi.board.local/, https://roshi.speech.local/,
-    # https://roshi.env.local/, and https://roshi.onelegal.local/ work automatically!
-    builtin_siblings = (
-        ("roshi-model-manager-mcp", "Roshi's Model Manager", "roshi.models.local", 8780),
-        ("roshi-agent-board-mcp", "Roshi's Agent Board", "roshi.board.local", 8785),
-        ("roshi-speech-mcp", "Roshi's Speech MCP", "roshi.speech.local", 8765),
-        ("roshi-environment-mcp", "Roshi's Environment Manager", "roshi.env.local", 8795),
-        ("roshi-one-legal-mcp", "Roshi's One Legal MCP", "roshi.onelegal.local", 8794),
-    )
+    # Built-in fallback routes for all 10 sibling Roshi local daemons
+    # so every canonical https://roshi.<service>.local/ works automatically!
+    builtin_siblings = CANONICAL_ROSHI_SIBLINGS
     for sid, sname, shost, sport in builtin_siblings:
         if shost in seen:
             continue
@@ -140,6 +154,7 @@ def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790, port_8
                 "localhost_alias": localhost_alias_for(shost),
                 "target_host": "127.0.0.1",
                 "port": sport,
+                "expected_exposure": "local_only",
                 "url": f"https://{shost}/",
                 "direct_url": f"https://{shost}/",
                 "zero_config_url": f"https://{localhost_alias_for(shost)}/",
@@ -213,18 +228,50 @@ def build_mdns_a_response(qname: str, ip_v4: str = "127.0.0.1", ttl: int = 120, 
 
 
 class MDNSResponder:
-    """Zero-admin cross-platform mDNS responder answering `roshi.*.local` with 127.0.0.1 on UDP 5353."""
+    """Zero-admin cross-platform mDNS responder on UDP 5353.
+
+    Answers `roshi.*.local` with `127.0.0.1` for loopback queries, and answers
+    with this machine's primary private LAN IPv4 address for LAN queries when
+    the target service has `expected_exposure == 'intranet'`.
+    """
 
     MDNS_ADDR = "224.0.0.251"
     MDNS_PORT = 5353
 
-    def __init__(self, get_hostnames_fn: Callable[[], set[str]]) -> None:
+    def __init__(
+        self,
+        get_hostnames_fn: Callable[[], set[str]],
+        get_intranet_hostnames_fn: Callable[[], set[str]] | None = None,
+        get_lan_ip_fn: Callable[[], str | None] | None = None,
+    ) -> None:
         self._get_hostnames = get_hostnames_fn
+        self._get_intranet_hostnames = get_intranet_hostnames_fn
+        self._get_lan_ip = get_lan_ip_fn or get_primary_lan_ipv4
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._sock: socket.socket | None = None
         self.active = False
         self.error = ""
+
+    def resolve_answer_ip(self, qname: str, sender_ip: str) -> str | None:
+        """Return the IPv4 answer for an mDNS query from sender_ip, or None to ignore."""
+        clean_name = (qname or "").strip().lower().rstrip(".")
+        if not clean_name:
+            return None
+        if is_loopback_ip(sender_ip):
+            known = {h.strip().lower().rstrip(".") for h in self._get_hostnames()}
+            return "127.0.0.1" if clean_name in known else None
+        if is_private_lan_ip(sender_ip):
+            if self._get_intranet_hostnames is None:
+                return None
+            intranet_hosts = {h.strip().lower().rstrip(".") for h in self._get_intranet_hostnames()}
+            if clean_name not in intranet_hosts:
+                return None
+            lan_ip = self._get_lan_ip()
+            if lan_ip and is_private_lan_ip(lan_ip):
+                return lan_ip
+            return None
+        return None
 
     def start(self) -> bool:
         if self._thread and self._thread.is_alive():
@@ -290,19 +337,23 @@ class MDNSResponder:
             questions = _parse_dns_questions(data)
             if not questions:
                 continue
-            known = self._get_hostnames()
+            sender_ip = addr[0] if addr else ""
             for qname, qtype, qclass in questions:
                 # Match A (1) or ANY (255) queries for our registered .local hostnames
-                if qtype in (1, 255) and qname in known:
-                    resp = build_mdns_a_response(qname, "127.0.0.1", ttl=120, tx_id=0)
-                    try:
-                        # Unicast-response bit (0x8000 in qclass) or non-5353 source port -> reply unicast too
-                        if (qclass & 0x8000) or addr[1] != self.MDNS_PORT:
-                            resp_u = build_mdns_a_response(qname, "127.0.0.1", ttl=120, tx_id=tx_id)
-                            self._sock.sendto(resp_u, addr)
-                        self._sock.sendto(resp, (self.MDNS_ADDR, self.MDNS_PORT))
-                    except OSError:
-                        pass
+                if qtype not in (1, 255):
+                    continue
+                answer_ip = self.resolve_answer_ip(qname, sender_ip)
+                if not answer_ip:
+                    continue
+                resp = build_mdns_a_response(qname, answer_ip, ttl=120, tx_id=0)
+                try:
+                    # Unicast-response bit (0x8000 in qclass) or non-5353 source port -> reply unicast too
+                    if (qclass & 0x8000) or addr[1] != self.MDNS_PORT:
+                        resp_u = build_mdns_a_response(qname, answer_ip, ttl=120, tx_id=tx_id)
+                        self._sock.sendto(resp_u, addr)
+                    self._sock.sendto(resp, (self.MDNS_ADDR, self.MDNS_PORT))
+                except OSError:
+                    pass
 
 
 def render_hosts_block(routes: list[dict[str, Any]]) -> str:
@@ -331,8 +382,14 @@ def get_hosts_sync_status(
     *,
     mdns_active: bool = False,
     port_80_active: bool = False,
+    self_exposure: str = "local_only",
 ) -> dict[str, Any]:
-    routes = collect_hostname_routes(db, daemon_port=daemon_port, port_80_active=port_80_active)
+    routes = collect_hostname_routes(
+        db,
+        daemon_port=daemon_port,
+        port_80_active=port_80_active,
+        self_exposure=self_exposure,
+    )
     hosts_path = get_hosts_file_path()
     desired = {r["hostname"] for r in routes if r.get("hostname")} | set(CANONICAL_ROSHI_HOSTNAMES.values())
     present: set[str] = set()

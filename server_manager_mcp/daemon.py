@@ -21,10 +21,10 @@ import httpx
 import psutil
 
 from .avatars import get_preset_asset, list_avatar_presets, save_uploaded_avatar
-from .config import ServerManagerConfig, load_config, save_settings
+from .config import ServerManagerConfig, ensure_daemon_token, load_config, mask_token, save_hosting_settings, save_settings
 from .dashboard import DASHBOARD_HTML
 from .db import ServerManagerDB
-from .hostnames import MDNSResponder, collect_hostname_routes, get_hosts_sync_status, sync_hosts_file
+from .hostnames import MDNSResponder, collect_hostname_routes, get_hosts_sync_status, normalize_local_hostname, sync_hosts_file
 from .installer import run_ecosystem_install
 from .tls import build_client_ssl_context, build_ssl_context, ensure_roshi_tls_certs, get_ca_trust_status, install_ca_trust
 from .keisaku import (
@@ -38,9 +38,13 @@ from .keisaku import (
 from .platform_net import (
     detect_firewall_backend,
     get_desktop_session_info,
+    get_lan_ipv4_addresses,
     get_os_notification_status,
+    get_primary_lan_ipv4,
     install_os_autostart,
     is_admin_or_root,
+    is_loopback_ip,
+    is_private_lan_ip,
     remove_os_autostart,
 )
 from .scanner import scan_listening_ports
@@ -69,13 +73,147 @@ class DaemonCore:
         self._last_traffic: dict[str, Any] = {}
         self._state_version = 0
         self._state_cond = threading.Condition()
-        self.mdns = MDNSResponder(self._get_local_mdns_hostnames)
+        self.mdns = MDNSResponder(
+            self._get_local_mdns_hostnames,
+            get_intranet_hostnames_fn=self._get_intranet_mdns_hostnames,
+            get_lan_ip_fn=get_primary_lan_ipv4,
+        )
         self.port_80_active = False
         self.port_443_active = False
 
     def _get_local_mdns_hostnames(self) -> set[str]:
-        routes = collect_hostname_routes(self.db, daemon_port=self.cfg.daemon_port, port_80_active=self.port_80_active)
+        routes = collect_hostname_routes(
+            self.db,
+            daemon_port=self.cfg.daemon_port,
+            port_80_active=self.port_80_active,
+            self_exposure=self.cfg.hosting_mode,
+        )
         return {r["hostname"].lower() for r in routes if r.get("hostname", "").endswith(".local")}
+
+    def _get_intranet_mdns_hostnames(self) -> set[str]:
+        routes = collect_hostname_routes(
+            self.db,
+            daemon_port=self.cfg.daemon_port,
+            port_80_active=self.port_80_active,
+            self_exposure=self.cfg.hosting_mode,
+        )
+        return {
+            r["hostname"].lower()
+            for r in routes
+            if r.get("hostname", "").endswith(".local")
+            and r.get("expected_exposure") in ("intranet", "exposed_internet")
+        }
+
+    def get_hosting_status(self) -> dict[str, Any]:
+        """Return safe, secret-free hosting & intranet access info for Server Manager itself."""
+        mode = self.cfg.hosting_mode if self.cfg.hosting_mode in ("local_only", "intranet") else "local_only"
+        lan_ips = get_lan_ipv4_addresses()
+        primary_lan_ip = lan_ips[0] if lan_ips else None
+        intranet_urls: list[str] = []
+        if mode == "intranet":
+            intranet_urls.append(self.cfg.dashboard_url)
+            for ip in lan_ips:
+                if self.port_443_active:
+                    intranet_urls.append(f"https://{ip}/")
+                intranet_urls.append(f"http://{ip}:{self.cfg.daemon_port}/")
+
+        auth_required = bool(self.cfg.require_auth or mode == "intranet")
+        if mode == "intranet":
+            ip_note = f" (or http://{primary_lan_ip}:{self.cfg.daemon_port}/)" if primary_lan_ip else ""
+            connect_instructions = (
+                f"Server Manager Intranet (LAN) mode is enabled. Access from another device on the same private LAN at "
+                f"{self.cfg.dashboard_url}{ip_note} using header 'Authorization: Bearer <token>' "
+                f"(token stored with 0600 permissions in {self.cfg.settings_path}). "
+                f"Install the Roshi Local Root CA ({self.cfg.daemon_base_url}/api/v1/tls/ca.crt) for trusted HTTPS."
+            )
+        else:
+            connect_instructions = (
+                f"Server Manager is in Local Only mode (loopback). Access locally at {self.cfg.dashboard_url}. "
+                "Enable Intranet mode to access Server Manager from other devices on your private LAN with Bearer auth."
+            )
+
+        return {
+            "service": "roshi-server-manager-mcp",
+            "mode": mode,
+            "exposure": mode,
+            "bind_host": self.cfg.daemon_host,
+            "port": self.cfg.daemon_port,
+            "canonical_url": self.cfg.dashboard_url,
+            "zero_config_url": "https://roshi.servers.localhost/",
+            "lan_ips": lan_ips,
+            "primary_lan_ip": primary_lan_ip,
+            "intranet_urls": intranet_urls,
+            "auth_required": auth_required,
+            "token_configured": bool(self.cfg.daemon_token),
+            "token_preview": mask_token(self.cfg.daemon_token),
+            "token_path": str(self.cfg.settings_path),
+            "port_443_active": self.port_443_active,
+            "mdns_active": self.mdns.active,
+            "connect_instructions": connect_instructions,
+        }
+
+    def set_hosting_mode(
+        self,
+        mode: str | None = None,
+        *,
+        require_auth: bool = True,
+        rotate_token: bool = False,
+    ) -> dict[str, Any]:
+        """Switch Server Manager between local_only and intranet (auto-generating a 0600 Bearer token) or rotate token."""
+        target_mode: str | None = None
+        if mode is not None and str(mode).strip() != "":
+            raw = str(mode).strip().lower()
+            if raw in ("local", "local_only", "loopback"):
+                target_mode = "local_only"
+            elif raw in ("intranet", "lan"):
+                target_mode = "intranet"
+            else:
+                raise ValueError("Invalid hosting mode. Expected 'local_only' or 'intranet'.")
+
+        rotated = False
+        if rotate_token:
+            ensure_daemon_token(self.cfg, rotate=True)
+            rotated = True
+
+        if target_mode == "intranet":
+            # Mandatory Bearer token by default when enabling intranet hosting
+            if require_auth and not self.cfg.daemon_token:
+                ensure_daemon_token(self.cfg, rotate=False)
+            save_hosting_settings(
+                self.cfg,
+                hosting_mode="intranet",
+                daemon_host="0.0.0.0",
+                require_auth=bool(require_auth),
+                daemon_token=self.cfg.daemon_token,
+            )
+            self.db.add_event(
+                "hosting_mode_changed",
+                "Server Manager hosting switched to INTRANET (LAN) with Bearer auth enabled.",
+                severity="warn",
+                payload={"mode": "intranet", "require_auth": bool(require_auth)},
+            )
+        elif target_mode == "local_only":
+            save_hosting_settings(
+                self.cfg,
+                hosting_mode="local_only",
+                daemon_host="127.0.0.1",
+                require_auth=False,
+            )
+            self.db.add_event(
+                "hosting_mode_changed",
+                "Server Manager hosting switched to LOCAL ONLY (127.0.0.1).",
+                severity="info",
+                payload={"mode": "local_only"},
+            )
+        elif rotated:
+            self.db.add_event(
+                "hosting_token_rotated",
+                "Rotated Server Manager Bearer token (saved with 0600 permissions).",
+                severity="info",
+            )
+
+        self.notify_state_changed()
+        return {"status": "ok", "rotated": rotated, **self.get_hosting_status()}
 
     def _get_all_tls_hostnames(self) -> list[str]:
         routes = collect_hostname_routes(self.db, daemon_port=self.cfg.daemon_port, port_80_active=self.port_80_active)
@@ -154,6 +292,7 @@ class DaemonCore:
             "os": f"{platform.system()} {platform.release()}",
             "pid": os.getpid(),
             "config": self.cfg.to_safe_dict(),
+            "hosting": self.get_hosting_status(),
             "os_notifications": get_os_notification_status(),
             "desktop_session": get_desktop_session_info(),
             "speech_status": get_roshi_speech_status(self.cfg),
@@ -163,6 +302,7 @@ class DaemonCore:
                 daemon_port=self.cfg.daemon_port,
                 mdns_active=self.mdns.active,
                 port_80_active=self.port_80_active,
+                self_exposure=self.cfg.hosting_mode,
             ),
             "tls": get_ca_trust_status(self.cfg, port_443_active=self.port_443_active),
             "servers": self.supervisor.list_servers(live_listeners=listeners),
@@ -189,6 +329,7 @@ class DaemonCore:
             "speech_status": st["speech_status"],
             "app_browser": st["app_browser"],
             "tls": st["tls"],
+            "hosting": st["hosting"],
             "config": st["config"],
             "registered_servers_count": len(st["servers"]),
             "open_ports_counts": st["scan"].get("counts", {}),
@@ -241,6 +382,7 @@ def build_http_server(
     host: str | None = None,
     port: int | None = None,
     require_auth: bool = False,
+    allow_loopback_without_auth: bool = False,
 ) -> ThreadingHTTPServer:
     bind_host = host or core.cfg.daemon_host
     bind_port = int(core.cfg.daemon_port if port is None else port)
@@ -257,11 +399,57 @@ def build_http_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _client_ip(self) -> str:
+            addr = getattr(self, "client_address", None)
+            if isinstance(addr, (tuple, list)) and addr:
+                return str(addr[0] or "127.0.0.1")
+            return "127.0.0.1"
+
+        def _enforce_self_lan_policy(self, *, head_only: bool = False) -> bool:
+            """Block non-loopback clients from accessing Server Manager itself unless Intranet mode is enabled."""
+            client_ip = self._client_ip()
+            if is_loopback_ip(client_ip):
+                return True
+            if not is_private_lan_ip(client_ip):
+                if head_only:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._send_json(
+                        {"error": "Public internet access is blocked. Roshi Server Manager only permits Local or Intranet (LAN) access."},
+                        status=403,
+                    )
+                return False
+            if core.cfg.hosting_mode != "intranet" and bind_host in ("127.0.0.1", "localhost", "::1"):
+                if head_only:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._send_json(
+                        {"error": "Service is configured for Local Only access. Enable Intranet access in its dashboard or Roshi Server Manager."},
+                        status=403,
+                    )
+                return False
+            return True
+
         def _check_auth(self, *, head_only: bool = False) -> bool:
-            if not (require_auth or (token and bind_host not in ("127.0.0.1", "localhost", "::1"))):
+            if not self._enforce_self_lan_policy(head_only=head_only):
+                return False
+            client_ip = self._client_ip()
+            if allow_loopback_without_auth and is_loopback_ip(client_ip):
+                return True
+            active_token = core.cfg.daemon_token or token
+            must_auth = bool(
+                require_auth
+                or (not is_loopback_ip(client_ip) and (core.cfg.require_auth or core.cfg.hosting_mode == "intranet" or bool(active_token)))
+                or (active_token and bind_host not in ("127.0.0.1", "localhost", "::1"))
+            )
+            if not must_auth:
                 return True
             hdr = self.headers.get("Authorization", "")
-            if hdr == f"Bearer {token}":
+            if active_token and hdr == f"Bearer {active_token}":
                 return True
             if head_only:
                 self.send_response(401)
@@ -294,18 +482,66 @@ def build_http_server(
             data = json.dumps(obj, default=str).encode("utf-8")
             self._send_bytes(data, "application/json; charset=utf-8", status=status)
 
+        def _resolve_target_exposure(self, target: dict[str, Any]) -> str:
+            """Look up the authoritative expected_exposure for a proxied route from SQLite DB (default 'local_only')."""
+            sid = target.get("server_id")
+            if sid:
+                srv = core.db.get_server(str(sid))
+                if srv and srv.get("expected_exposure"):
+                    return str(srv["expected_exposure"])
+            target_host = (target.get("hostname") or "").strip().lower()
+            target_port = target.get("port")
+            for srv in core.db.list_servers():
+                srv_hn = normalize_local_hostname(srv.get("local_hostname"), srv.get("name", "")).lower()
+                if (target_host and srv_hn == target_host) or (target_port and srv.get("port") == target_port):
+                    return str(srv.get("expected_exposure") or "local_only")
+            return "local_only"
+
         def _maybe_proxy_by_hostname(self, method: str) -> bool:
             """If Host header matches a registered `roshi.<service>.local` / `.localhost` route, reverse-proxy to that server."""
             host_hdr = (self.headers.get("Host") or "").strip().lower().split(":", 1)[0]
             if not host_hdr or host_hdr in ("127.0.0.1", "localhost", "::1", "roshi.servers.local", "roshi.servers.localhost"):
                 return False
-            routes = collect_hostname_routes(core.db, daemon_port=core.cfg.daemon_port)
+            routes = collect_hostname_routes(core.db, daemon_port=core.cfg.daemon_port, self_exposure=core.cfg.hosting_mode)
             target = next(
                 (r for r in routes if not r.get("builtin") and r.get("port") and host_hdr in (r["hostname"], r["localhost_alias"])),
                 None,
             )
             if not target:
                 return False
+
+            # Enforce Local Only / Intranet (LAN) exposure policy for non-loopback clients
+            client_ip = self._client_ip()
+            if not is_loopback_ip(client_ip):
+                expected_exposure = self._resolve_target_exposure(target)
+                if not is_private_lan_ip(client_ip):
+                    if expected_exposure != "exposed_internet":
+                        err_msg = (
+                            "Service is configured for Local Only access. Enable Intranet access in its dashboard or Roshi Server Manager."
+                            if expected_exposure == "local_only"
+                            else "Service is configured for Intranet (LAN) access only. Public internet clients are blocked."
+                        )
+                        if method == "HEAD":
+                            self.send_response(403)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                        else:
+                            self._send_json({"error": err_msg}, status=403)
+                        return True
+                elif expected_exposure not in ("intranet", "exposed_internet"):
+                    if method == "HEAD":
+                        self.send_response(403)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    else:
+                        self._send_json(
+                            {
+                                "error": "Service is configured for Local Only access. Enable Intranet access in its dashboard or Roshi Server Manager."
+                            },
+                            status=403,
+                        )
+                    return True
+
             upstream_url = f"http://{target['target_host']}:{int(target['port'])}{self.path}"
             length = int(self.headers.get("Content-Length") or "0")
             body = self.rfile.read(min(length, 16 * 1024 * 1024)) if length > 0 else None
@@ -314,6 +550,9 @@ def build_http_server(
                 for k, v in self.headers.items()
                 if k.lower() not in ("host", "connection", "content-length")
             }
+            fwd_headers["X-Forwarded-For"] = client_ip
+            fwd_headers["X-Real-IP"] = client_ip
+            fwd_headers["X-Forwarded-Host"] = host_hdr
             try:
                 with httpx.Client(timeout=15.0, trust_env=False, follow_redirects=False) as client:
                     resp = client.request(method, upstream_url, content=body, headers=fwd_headers)
@@ -445,6 +684,10 @@ def build_http_server(
                 self._send_json({"status": "ok", "pid": os.getpid(), "version": "0.1.0"})
                 return
 
+            if path == "/api/v1/hosting":
+                self._send_json(core.get_hosting_status())
+                return
+
             if path == "/api/v1/doctor":
                 self._send_json(core.doctor())
                 return
@@ -568,10 +811,41 @@ def build_http_server(
             body = self._read_json()
 
             try:
+                if path == "/api/v1/hosting":
+                    action = str(body.get("action") or "").strip().lower()
+                    mode = body.get("mode")
+                    rotate = bool(body.get("rotate_token", False))
+                    req_auth = bool(body.get("require_auth", True))
+                    if action == "status":
+                        self._send_json(core.get_hosting_status())
+                        return
+                    if action in ("enable_intranet", "enable-intranet"):
+                        mode = "intranet"
+                    elif action in ("disable_intranet", "disable-intranet"):
+                        mode = "local_only"
+                    elif action in ("rotate_token", "rotate-token"):
+                        rotate = True
+                    res = core.set_hosting_mode(mode=mode, require_auth=req_auth, rotate_token=rotate)
+                    self._send_json(res)
+                    return
+
                 if path == "/api/v1/servers":
                     srv = core.supervisor.register_server(body)
                     core.notify_state_changed()
                     self._send_json({"status": "ok", "server": srv})
+                    return
+
+                if path.startswith("/api/v1/servers/") and path.endswith("/exposure"):
+                    sid = urllib.parse.unquote(path.split("/")[4])
+                    exposure = str(body.get("exposure") or body.get("mode") or "local_only")
+                    res = core.supervisor.set_server_exposure(
+                        sid,
+                        exposure=exposure,
+                        require_auth=bool(body.get("require_auth", True)),
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    core.notify_state_changed()
+                    self._send_json(res)
                     return
 
                 if path.startswith("/api/v1/servers/") and path.endswith("/start"):
@@ -846,6 +1120,9 @@ def start_daemon_background(cfg: ServerManagerConfig, wait_sec: float = 8.0) -> 
         "--port",
         str(cfg.daemon_port),
     ]
+    if cfg.hosting_mode == "intranet" or cfg.require_auth or cfg.daemon_host not in ("127.0.0.1", "localhost", "::1"):
+        ensure_daemon_token(cfg, rotate=False)
+        cmd.append("--require-auth")
     kwargs: dict[str, Any] = {
         "env": env,
         "stdout": log_fh,
@@ -911,15 +1188,40 @@ def serve_forever(host: str | None = None, port: int | None = None, require_auth
         cfg.daemon_host = host
     if port:
         cfg.daemon_port = int(port)
+    explicit_require_auth = bool(require_auth)
+    if cfg.hosting_mode == "intranet" or cfg.daemon_host not in ("127.0.0.1", "localhost", "::1"):
+        ensure_daemon_token(cfg, rotate=False)
+        if cfg.hosting_mode == "intranet" and cfg.require_auth:
+            require_auth = True
     core = DaemonCore(cfg)
-    server = build_http_server(core, host=cfg.daemon_host, port=cfg.daemon_port, require_auth=require_auth)
+    server = build_http_server(
+        core,
+        host=cfg.daemon_host,
+        port=cfg.daemon_port,
+        require_auth=require_auth,
+        allow_loopback_without_auth=not explicit_require_auth,
+    )
 
-    # Opportunistic port-80 loopback reverse-proxy listener so `http://roshi.servers.local/`
+    any_intranet = cfg.hosting_mode == "intranet" or any(
+        s.get("expected_exposure") in ("intranet", "exposed_internet") for s in core.db.list_servers()
+    )
+    proxy_bind_host = "0.0.0.0" if any_intranet else "127.0.0.1"
+    if any_intranet:
+        ensure_daemon_token(cfg, rotate=False)
+    proxy_require_auth = bool(any_intranet)
+
+    # Opportunistic port-80 reverse-proxy listener so `http://roshi.servers.local/`
     # (and `http://roshi.<service>.local/`) work with NO port number whenever port 80 is bindable!
     port80_server: ThreadingHTTPServer | None = None
-    if cfg.daemon_port != 80 and not require_auth:
+    if cfg.daemon_port != 80:
         try:
-            port80_server = build_http_server(core, host="127.0.0.1", port=80, require_auth=False)
+            port80_server = build_http_server(
+                core,
+                host=proxy_bind_host,
+                port=80,
+                require_auth=proxy_require_auth,
+                allow_loopback_without_auth=not explicit_require_auth,
+            )
             core.port_80_active = True
             threading.Thread(
                 target=port80_server.serve_forever,
@@ -934,10 +1236,17 @@ def serve_forever(host: str | None = None, port: int | None = None, require_auth
     # Opportunistic port-443 HTTPS reverse-proxy listener using one shared Roshi Local Root CA
     # so `https://roshi.servers.local/` (and every `https://roshi.<service>.local/`) works cleanly!
     port443_server: ThreadingHTTPServer | None = None
-    if cfg.daemon_port != 443 and not require_auth:
+    if cfg.daemon_port != 443:
         try:
-            ssl_ctx, _ = build_ssl_context(core.cfg, core._get_all_tls_hostnames())
-            port443_server = build_http_server(core, host="127.0.0.1", port=443, require_auth=False)
+            extra_ips = get_lan_ipv4_addresses() if any_intranet else None
+            ssl_ctx, _ = build_ssl_context(core.cfg, core._get_all_tls_hostnames(), extra_ips=extra_ips)
+            port443_server = build_http_server(
+                core,
+                host=proxy_bind_host,
+                port=443,
+                require_auth=proxy_require_auth,
+                allow_loopback_without_auth=not explicit_require_auth,
+            )
             port443_server.socket = ssl_ctx.wrap_socket(port443_server.socket, server_side=True)
             core.port_443_active = True
             threading.Thread(

@@ -80,3 +80,34 @@ class ServerManagerClient:
 
     def delete(self, path: str, timeout: float = 15.0) -> Any:
         return self._request("DELETE", path, timeout=timeout, return_error_json=True)
+
+    def get_hosting(self) -> Any:
+        return self.get("/api/v1/hosting")
+
+    def set_hosting(
+        self,
+        *,
+        mode: str | None = None,
+        action: str | None = None,
+        require_auth: bool = True,
+        rotate_token: bool = False,
+    ) -> Any:
+        payload: dict[str, Any] = {"require_auth": require_auth, "rotate_token": rotate_token}
+        if mode is not None:
+            payload["mode"] = mode
+        if action is not None:
+            payload["action"] = action
+        return self.post("/api/v1/hosting", payload)
+
+    def set_server_exposure(
+        self,
+        server_id: str,
+        exposure: str = "local_only",
+        *,
+        require_auth: bool = True,
+        dry_run: bool = False,
+    ) -> Any:
+        return self.post(
+            f"/api/v1/servers/{server_id}/exposure",
+            {"exposure": exposure, "require_auth": require_auth, "dry_run": dry_run},
+        )

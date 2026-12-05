@@ -223,6 +223,68 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .server-blurb { font-size: 13px; color: #b7c6db; margin-top: 4px; }
     .server-pills { display: flex; gap: 6px; flex-wrap: wrap; }
     .server-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 6px; border-top: 1px solid rgba(37, 54, 80, 0.6); }
+    .intranet-box {
+      background: rgba(245, 158, 11, 0.08);
+      border: 1px solid rgba(245, 158, 11, 0.38);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: grid;
+      gap: 6px;
+      font-size: 12px;
+    }
+    .intranet-box-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-weight: 700;
+      color: #fde68a;
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .intranet-url-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: rgba(8, 16, 28, 0.72);
+      border: 1px solid rgba(37, 54, 80, 0.85);
+      border-radius: 7px;
+      padding: 5px 8px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      word-break: break-all;
+    }
+    .intranet-url-row a { color: var(--accent); text-decoration: none; }
+    .intranet-url-row a:hover { text-decoration: underline; }
+    .hosting-panel {
+      display: grid;
+      gap: 10px;
+      background: linear-gradient(135deg, rgba(16, 29, 50, 0.92), rgba(11, 20, 36, 0.96));
+      border: 1px solid rgba(212, 168, 83, 0.35);
+    }
+    .hosting-meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+      font-size: 12.5px;
+    }
+    .hosting-meta-item {
+      background: #0a1424;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 12px;
+      display: grid;
+      gap: 4px;
+    }
+    .hosting-meta-label {
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
 
     .pill {
       display: inline-flex;
@@ -503,6 +565,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <span id="live-dot" class="dot" title="Live SSE telemetry"></span>
     </div>
     <div class="header-actions">
+      <span id="hosting-mode-pill" class="pill local" title="Server Manager hosting mode">LOCAL ONLY</span>
       <span id="os-notif-pill" class="pill muted" title="OS Notification / Do Not Disturb status">OS Alerts: checking...</span>
       <button type="button" class="primary" id="btn-open-register">+ Register Server</button>
       <button type="button" id="btn-rescan">Scan Ports Now</button>
@@ -575,6 +638,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div class="kpi-val" style="color:var(--gold)" id="kpi-alerts">0</div>
             <div class="kpi-sub">Threats awaiting judgment</div>
           </div>
+        </div>
+
+        <div class="card hosting-panel" id="self-hosting-card">
+          <div class="card-header" style="margin-bottom:4px;">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <h2>Server Manager Hosting &amp; Intranet Access</h2>
+              <span id="self-hosting-badge" class="pill local">LOCAL ONLY</span>
+              <span id="self-auth-badge" class="pill muted">Bearer Auth: Standby</span>
+            </div>
+            <div class="toolbar">
+              <button type="button" class="gold sm" id="btn-toggle-self-hosting">Enable Intranet</button>
+              <button type="button" class="sm" id="btn-rotate-self-token" style="display:none;">Rotate Bearer Token</button>
+              <a class="btn sm" href="/api/v1/tls/ca.crt" download="roshi-local-ca.crt" style="text-decoration:none;">Download Roshi CA</a>
+            </div>
+          </div>
+          <div class="hosting-meta-grid">
+            <div class="hosting-meta-item">
+              <span class="hosting-meta-label">Canonical HTTPS URL</span>
+              <div class="mono"><a href="https://roshi.servers.local/" target="_blank" rel="noopener" style="color:var(--gold);font-weight:700;text-decoration:none;">https://roshi.servers.local/</a></div>
+            </div>
+            <div class="hosting-meta-item">
+              <span class="hosting-meta-label">Private LAN IP(s)</span>
+              <div class="mono" id="self-hosting-lan-ips">Detecting...</div>
+            </div>
+            <div class="hosting-meta-item">
+              <span class="hosting-meta-label">Auth &amp; Token File</span>
+              <div class="mono" id="self-hosting-token-info">Local loopback (no LAN exposure)</div>
+            </div>
+          </div>
+          <div id="self-hosting-intranet-box" class="intranet-box" style="display:none;"></div>
+          <div id="self-hosting-note" class="muted" style="font-size:12px;"></div>
         </div>
 
         <div class="card">
@@ -1063,14 +1157,51 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function api(path, opts = {}) {
+      const savedToken = sessionStorage.getItem('rsm_bearer_token') || '';
+      const authHeaders = savedToken ? { Authorization: `Bearer ${savedToken}` } : {};
       const res = await fetch(path, {
-        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        headers: { 'Content-Type': 'application/json', ...authHeaders, ...(opts.headers || {}) },
         ...opts,
       });
       const json = await res.json().catch(() => ({}));
+      if (res.status === 401 && !opts._retriedAuth) {
+        const entered = prompt('Roshi Server Manager Intranet Bearer Token required:');
+        if (entered && entered.trim()) {
+          sessionStorage.setItem('rsm_bearer_token', entered.trim());
+          return api(path, { ...opts, _retriedAuth: true });
+        }
+      }
       if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
       return json;
     }
+
+    function policyPill(exp) {
+      if (exp === 'exposed_internet') return `<span class="pill internet" title="Configured exposure policy">Policy: Internet</span>`;
+      if (exp === 'intranet') return `<span class="pill intranet" title="Configured exposure policy">Policy: Intranet (LAN)</span>`;
+      return `<span class="pill local" title="Configured exposure policy">Policy: Local Only</span>`;
+    }
+
+    window.copyText = async (text, btn) => {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        if (btn) {
+          const prev = btn.textContent;
+          btn.textContent = 'Copied!';
+          setTimeout(() => { btn.textContent = prev; }, 1400);
+        }
+      } catch (e) {
+        alert(`Copy failed: ${e.message}`);
+      }
+    };
 
     // Tabs
     const tabs = [...document.querySelectorAll('[role="tab"]')];
@@ -1215,22 +1346,84 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         nPill.title = osNotif.detail || 'OS notifications enabled';
       }
 
-      renderServers(servers, listeners);
+      renderHostingPanel(d.hosting || {});
+      renderServers(servers, listeners, d.hosting || {});
       renderPorts(scan);
       renderTraffic(traffic);
       renderSecurity(alerts, d.allowlist || [], d.intel || {});
       renderSettingsAndForensics(d.config || {}, d.forensics || [], d.events || [], osNotif, d.speech_status || {}, d.app_browser || {}, d.hostnames || {}, d.tls || {});
     }
 
-    function renderServers(servers, listeners) {
+    function renderHostingPanel(h) {
+      const isIntranet = h.mode === 'intranet';
+      const hdrPill = $('hosting-mode-pill');
+      hdrPill.className = isIntranet ? 'pill intranet' : 'pill local';
+      hdrPill.textContent = isIntranet ? 'INTRANET (LAN)' : 'LOCAL ONLY';
+
+      const badge = $('self-hosting-badge');
+      badge.className = isIntranet ? 'pill intranet' : 'pill local';
+      badge.textContent = isIntranet ? 'INTRANET (LAN)' : 'LOCAL ONLY';
+
+      const authBadge = $('self-auth-badge');
+      if (isIntranet || h.auth_required) {
+        authBadge.className = 'pill gold';
+        authBadge.textContent = h.token_configured ? `Bearer Auth Required (${h.token_preview || 'configured'})` : 'Bearer Auth Required';
+      } else {
+        authBadge.className = 'pill muted';
+        authBadge.textContent = 'Bearer Auth: Standby';
+      }
+
+      const toggleBtn = $('btn-toggle-self-hosting');
+      toggleBtn.textContent = isIntranet ? 'Switch to Local Only' : 'Enable Intranet';
+      toggleBtn.className = isIntranet ? 'ok sm' : 'gold sm';
+      toggleBtn.dataset.targetMode = isIntranet ? 'local_only' : 'intranet';
+
+      $('btn-rotate-self-token').style.display = (isIntranet || h.token_configured) ? 'inline-flex' : 'none';
+      const lanIps = h.lan_ips || [];
+      $('self-hosting-lan-ips').textContent = lanIps.length ? lanIps.join(', ') : 'No private LAN IPv4 detected';
+      $('self-hosting-token-info').textContent = h.token_configured
+        ? `Token ${h.token_preview || '***'} · saved (0600)`
+        : 'Auto-generated (0600) when Intranet is enabled';
+
+      const box = $('self-hosting-intranet-box');
+      if (isIntranet) {
+        const urls = (h.intranet_urls || []).filter((u) => !u.includes('127.0.0.1') && !u.includes('localhost'));
+        box.style.display = 'grid';
+        box.innerHTML = `
+          <div class="intranet-box-head">
+            <span>Intranet Access Info (Server Manager)</span>
+            <span class="pill gold">Bearer Auth Mandatory</span>
+          </div>
+          ${urls.map((u) => `
+            <div class="intranet-url-row">
+              <a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>
+              <button type="button" class="sm" onclick="copyText('${esc(u)}', this)">Copy</button>
+            </div>
+          `).join('')}
+        `;
+      } else {
+        box.style.display = 'none';
+        box.innerHTML = '';
+      }
+      $('self-hosting-note').textContent = h.connect_instructions || '';
+    }
+
+    function renderServers(servers, listeners, hosting = {}) {
       const q = ($('server-search').value || '').trim().toLowerCase();
-      const filtered = servers.filter((s) => !q || `${s.name} ${s.blurb} ${s.port} ${(s.tags || []).join(' ')}`.toLowerCase().includes(q));
+      const filtered = servers.filter((s) => !q || `${s.name} ${s.blurb} ${s.port} ${s.local_hostname || ''} ${(s.tags || []).join(' ')}`.toLowerCase().includes(q));
+      const fallbackLanIp = hosting.primary_lan_ip || '';
       if (!filtered.length) {
         $('registered-servers-grid').innerHTML = `<div class="empty">No registered servers match. Click "+ Register Server" or adopt a discovered running server below.</div>`;
       } else {
         $('registered-servers-grid').innerHTML = filtered.map((s) => {
           const isRun = s.status === 'running' || s.status === 'running_external';
           const dotClass = isRun ? 'dot' : 'dot offline';
+          const policy = s.expected_exposure || 'local_only';
+          const isIntranet = policy === 'intranet';
+          const nextExposure = isIntranet ? 'local_only' : 'intranet';
+          const canonicalUrl = s.hostname_url || (s.local_hostname ? `https://${s.local_hostname}/` : '');
+          const lanIp = s.primary_lan_ip || fallbackLanIp;
+          const lanDirectUrl = lanIp ? (s.port ? `http://${lanIp}:${s.port}/` : `https://${lanIp}/`) : '';
           return `
             <article class="server-card">
               <div class="server-top">
@@ -1245,13 +1438,38 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               </div>
               <div class="server-pills">
                 ${s.port ? `<span class="pill accent">:${esc(s.port)}</span>` : ''}
-                ${s.local_hostname ? `<span class="pill gold" title="Zero-config alias: ${esc(s.localhost_alias || '')}">${esc(s.local_hostname)}</span>` : ''}
+                ${s.local_hostname ? `<a class="pill gold" href="${esc(canonicalUrl)}" target="_blank" rel="noopener" style="text-decoration:none;" title="Open ${esc(canonicalUrl)}">${esc(s.local_hostname)}</a>` : ''}
+                ${policyPill(policy)}
                 ${expPill(s.live_exposure)}
                 <span class="pill muted">${esc(s.status)}</span>
                 <span class="pill gold">${esc(s.category)}</span>
                 ${(s.tags || []).map((t) => `<span class="pill muted">#${esc(t)}</span>`).join('')}
               </div>
+              ${isIntranet ? `
+                <div class="intranet-box">
+                  <div class="intranet-box-head">
+                    <span>Intranet Access Info</span>
+                    <span class="pill gold">Bearer Auth</span>
+                  </div>
+                  ${canonicalUrl ? `
+                    <div class="intranet-url-row">
+                      <a href="${esc(canonicalUrl)}" target="_blank" rel="noopener">${esc(canonicalUrl)}</a>
+                      <button type="button" class="sm" onclick="copyText('${esc(canonicalUrl)}', this)">Copy</button>
+                    </div>
+                  ` : ''}
+                  ${lanDirectUrl ? `
+                    <div class="intranet-url-row">
+                      <a href="${esc(lanDirectUrl)}" target="_blank" rel="noopener">${esc(lanDirectUrl)}</a>
+                      <button type="button" class="sm" onclick="copyText('${esc(lanDirectUrl)}', this)">Copy</button>
+                    </div>
+                  ` : ''}
+                  <div class="muted" style="font-size:11px;">Reachable on private LAN via mDNS or LAN IP. Non-intranet services stay blocked (HTTP 403).</div>
+                </div>
+              ` : ''}
               <div class="server-actions">
+                <button type="button" class="sm ${isIntranet ? 'ok' : 'gold'}" onclick="toggleServerExposure('${esc(s.server_id)}','${nextExposure}')">
+                  ${isIntranet ? 'Local Only' : 'Enable Intranet'}
+                </button>
                 ${s.command ? (isRun
                   ? `<button type="button" class="sm danger" onclick="srvAction('${esc(s.server_id)}','stop')">Stop</button>
                      <button type="button" class="sm" onclick="srvAction('${esc(s.server_id)}','restart')">Restart</button>`
@@ -1519,6 +1737,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     // Actions
+    window.toggleServerExposure = async (id, targetExposure) => {
+      try {
+        const res = await api(`/api/v1/servers/${encodeURIComponent(id)}/exposure`, {
+          method: 'POST',
+          body: JSON.stringify({ exposure: targetExposure, require_auth: true, dry_run: false }),
+        });
+        await refreshNow();
+        if (res.restart_required) {
+          alert(`Exposure updated to ${res.exposure}. Restart this managed server to apply its new bind address.`);
+        }
+      } catch (e) { alert(e.message); }
+    };
     window.srvAction = async (id, act) => {
       try {
         await api(`/api/v1/servers/${encodeURIComponent(id)}/${act}`, { method: 'POST', body: '{}' });
@@ -1687,6 +1917,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } catch (err) { alert(err.message); }
     });
 
+    $('btn-toggle-self-hosting').addEventListener('click', async (e) => {
+      const targetMode = e.currentTarget.dataset.targetMode || 'intranet';
+      try {
+        await api('/api/v1/hosting', {
+          method: 'POST',
+          body: JSON.stringify({ mode: targetMode, require_auth: true }),
+        });
+        await refreshNow();
+      } catch (err) { alert(err.message); }
+    });
+    $('btn-rotate-self-token').addEventListener('click', async () => {
+      if (!confirm('Rotate Server Manager Bearer token? Existing LAN clients will need the new token from settings.json.')) return;
+      try {
+        const res = await api('/api/v1/hosting', {
+          method: 'POST',
+          body: JSON.stringify({ rotate_token: true }),
+        });
+        alert(`Bearer token rotated (${res.token_preview || 'updated'}) and saved with 0600 permissions.`);
+        await refreshNow();
+      } catch (err) { alert(err.message); }
+    });
+
     $('btn-rescan').addEventListener('click', async () => {
       await api('/api/v1/scan', { method: 'POST', body: JSON.stringify({ force_refresh: true }) });
       await refreshNow();
@@ -1840,7 +2092,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       state.trFilter = b.dataset.trFilter;
       if (state.data) renderTraffic(state.data.traffic || {});
     }));
-    $('server-search').addEventListener('input', () => state.data && renderServers(state.data.servers || [], state.data.scan?.listeners || []));
+    $('server-search').addEventListener('input', () => state.data && renderServers(state.data.servers || [], state.data.scan?.listeners || [], state.data.hosting || {}));
     $('port-search').addEventListener('input', () => state.data && renderPorts(state.data.scan || {}));
     $('traffic-search').addEventListener('input', () => state.data && renderTraffic(state.data.traffic || {}));
 

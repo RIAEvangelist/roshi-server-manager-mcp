@@ -102,6 +102,22 @@ def _maybe_run_first_time_https_install(py: Path, env: dict[str, str]) -> None:
         return
 
     state_dir.mkdir(parents=True, exist_ok=True)
+    # Single-instance guard: hosts like Antigravity may spawn 2+ MCP workers simultaneously;
+    # only the first worker should launch the one-time OS trust/hosts prompt!
+    spawn_lock = state_dir / ".install_spawn.lock"
+    try:
+        if spawn_lock.exists():
+            import time
+
+            if (time.time() - spawn_lock.stat().st_mtime) > 180.0:
+                spawn_lock.unlink(missing_ok=True)
+        fd = os.open(str(spawn_lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode("ascii"))
+        os.close(fd)
+    except FileExistsError:
+        return
+    except OSError:
+        pass
     log_path = state_dir / "install_setup.log"
     sys.stderr.write(
         "[roshi-server-manager-mcp] Running first-time Shared Local HTTPS CA & roshi.*.local setup...\n"

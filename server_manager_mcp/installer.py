@@ -126,8 +126,8 @@ def _run_elevated_worker_subprocess(
             return "'" + s.replace("'", "''") + "'"
 
         py_args_joined = ", ".join(_ps_quote(a) for a in worker_args)
-        # Write a tiny temp script under state_dir so quoting/PYTHONPATH is rock-solid across UAC
-        helper_ps1 = cfg.state_dir / "_elevated_setup_worker.ps1"
+        # Write a clearly named script under state_dir so UAC "Show more details" identifies Roshi Server Manager
+        helper_ps1 = cfg.state_dir / "Roshi-Server-Manager-HTTPS-Setup.ps1"
         helper_ps1.write_text(
             "\n".join(
                 [
@@ -187,7 +187,15 @@ def _run_elevated_worker_subprocess(
             cmd = ["sudo", "env", f"PYTHONPATH={repo_root}", py_exe, *worker_args]
         else:
             escaped = shell_cmd.replace("\\", "\\\\").replace('"', '\\"')
-            cmd = ["osascript", "-e", f'do shell script "{escaped}" with administrator privileges']
+            mac_prompt = (
+                "Roshi's Server Manager MCP needs permission to trust the Shared Roshi Local Root CA "
+                "and enable roshi.*.local addresses."
+            )
+            cmd = [
+                "osascript",
+                "-e",
+                f'do shell script "{escaped}" with prompt "{mac_prompt}" with administrator privileges',
+            ]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120.0)
             return {"attempted": True, "succeeded": proc.returncode == 0, "returncode": proc.returncode, "stderr": (proc.stderr or "").strip()}
@@ -267,6 +275,85 @@ def run_ecosystem_install(
             "hostnames": get_hosts_sync_status(db, daemon_port=cfg.daemon_port),
         }
 
+    # Single-instance lock so parallel MCP launches never pop duplicate UAC/admin prompts
+    run_lock = cfg.state_dir / ".install_run.lock"
+    lock_acquired = False
+    if first_run_only and not dry_run:
+        import time
+
+        try:
+            if run_lock.exists() and (time.time() - run_lock.stat().st_mtime) > 180.0:
+                run_lock.unlink(missing_ok=True)
+            fd = os.open(str(run_lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+            os.close(fd)
+            lock_acquired = True
+        except FileExistsError:
+            return {
+                "status": "already_in_progress",
+                "certs": ensure_roshi_tls_certs(cfg, hostnames),
+            }
+        except OSError:
+            pass
+
+    try:
+        return _run_ecosystem_install_inner(
+            cfg,
+            db,
+            hostnames,
+            marker,
+            trust_ca=trust_ca,
+            sync_hosts=sync_hosts,
+            allow_elevation=allow_elevation,
+            install_autostart=install_autostart,
+            dry_run=dry_run,
+        )
+    finally:
+        if lock_acquired:
+            try:
+                run_lock.unlink(missing_ok=True)
+                (cfg.state_dir / ".install_spawn.lock").unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _confirm_roshi_uac_prompt_windows() -> bool:
+    """Show a clear, branded Roshi Server Manager dialog before Windows UAC so users know the PowerShell prompt is ours."""
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+
+        title = "Roshi's Server Manager MCP — First-Time HTTPS Setup"
+        body = (
+            "Roshi's Server Manager MCP is finishing one-time setup so your local Roshi apps "
+            "(https://roshi.servers.local/, roshi.models.local, roshi.board.local) work securely over HTTPS.\n\n"
+            "Next, Windows will show ONE Administrator permission prompt from 'Windows PowerShell' "
+            "(running Roshi-Server-Manager-HTTPS-Setup.ps1) to:\n"
+            "  • Trust the local Roshi Root Certificate\n"
+            "  • Enable roshi.*.local local addresses\n\n"
+            "Click OK to continue, or Cancel to skip for now."
+        )
+        # MB_OKCANCEL (0x1) | MB_ICONINFORMATION (0x40) | MB_SETFOREGROUND (0x10000) | MB_TOPMOST (0x40000)
+        res = ctypes.windll.user32.MessageBoxW(0, body, title, 0x00050041)
+        return int(res) == 1  # IDOK
+    except Exception:
+        return True
+
+
+def _run_ecosystem_install_inner(
+    cfg: ServerManagerConfig,
+    db: ServerManagerDB,
+    hostnames: list[str],
+    marker: Path,
+    *,
+    trust_ca: bool,
+    sync_hosts: bool,
+    allow_elevation: bool,
+    install_autostart: bool,
+    dry_run: bool,
+) -> dict[str, Any]:
+
     # Step 1: Always generate the Shared Roshi Local Root CA + multi-SAN leaf cert (0 prompts, offline)
     cert_info = ensure_roshi_tls_certs(cfg, hostnames)
     trust_before = get_ca_trust_status(cfg)
@@ -305,10 +392,16 @@ def run_ecosystem_install(
         status = "configured"
     elif can_uac or interactive:
         # Prefer ONE single elevation prompt when hosts sync (or silent Machine CA trust) is requested:
-        # on Windows, UAC runs on Session 1's visible Secure Desktop and both trusts the CA silently
-        # and syncs C:\Windows\System32\drivers\etc\hosts in one click!
+        # on Windows, first show a clear Roshi-branded dialog explaining that the upcoming PowerShell UAC
+        # prompt belongs to Roshi's Server Manager MCP, then elevate once to trust CA + sync hosts!
         if allow_elevation and can_uac and (need_hosts or need_trust):
-            elevation_res = _run_elevated_worker_subprocess(cfg, trust_ca=need_trust, sync_hosts=need_hosts)
+            proceed = True
+            if sys.platform == "win32" and interactive:
+                proceed = _confirm_roshi_uac_prompt_windows()
+            if proceed:
+                elevation_res = _run_elevated_worker_subprocess(cfg, trust_ca=need_trust, sync_hosts=need_hosts)
+            else:
+                elevation_res = {"attempted": False, "succeeded": False, "declined_by_user": True}
 
         # Re-check trust after elevation (covers user cancelling UAC or non-elevated Linux/macOS);
         # only invoke non-elevated GUI dialog fallback when on the default interactive desktop.

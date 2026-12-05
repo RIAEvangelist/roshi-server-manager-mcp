@@ -438,6 +438,10 @@ def test_unified_ecosystem_install_flow(monkeypatch: pytest.MonkeyPatch, tmp_pat
     fake_hosts = tmp_path / "hosts"
     fake_hosts.write_text("# existing hosts\n127.0.0.1 localhost\n", encoding="utf-8")
 
+    # Keep test hermetic even on machines where Roshi CA & hosts are already installed
+    monkeypatch.setattr("server_manager_mcp.hostnames.get_hosts_file_path", lambda: fake_hosts)
+    monkeypatch.setattr("server_manager_mcp.installer.get_ca_trust_status", lambda *a, **kw: {"trusted": False})
+
     # 1. Dry run generates CA + leaf cert and previews trust + hosts sync without touching OS
     dry = run_ecosystem_install(cfg, dry_run=True)
     assert dry["status"] == "dry_run"
@@ -452,8 +456,16 @@ def test_unified_ecosystem_install_flow(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert deferred["certs"]["ready"] is True
     assert not get_install_marker_path(cfg).exists()
 
-    # 3. Elevated worker writes managed roshi.*.local block cleanly into hosts file
-    monkeypatch.setattr("server_manager_mcp.hostnames.get_hosts_file_path", lambda: fake_hosts)
+    # 3. Single-instance lock prevents parallel MCP launches from popping duplicate prompts
+    run_lock = cfg.state_dir / ".install_run.lock"
+    run_lock.write_text("99999", encoding="utf-8")
+    try:
+        dup = run_ecosystem_install(cfg, first_run_only=True)
+        assert dup["status"] == "already_in_progress"
+    finally:
+        run_lock.unlink(missing_ok=True)
+
+    # 4. Elevated worker writes managed roshi.*.local block cleanly into hosts file
     monkeypatch.setattr("server_manager_mcp.hostnames.is_admin_or_root", lambda: True)
     monkeypatch.setattr("server_manager_mcp.installer.is_admin_or_root", lambda: True)
     monkeypatch.setattr("server_manager_mcp.installer.install_ca_trust", lambda *a, **kw: {"status": "trusted"})
@@ -468,7 +480,7 @@ def test_unified_ecosystem_install_flow(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert "127.0.0.1 roshi.board.local" in hosts_text
     assert "127.0.0.1 roshi.speech.local" in hosts_text
 
-    # 4. Subsequent first_run_only call sees both configured, writes marker, and short-circuits on repeat
+    # 5. Subsequent first_run_only call sees both configured, writes marker, and short-circuits on repeat
     done = run_ecosystem_install(cfg, first_run_only=True)
     assert done["status"] == "configured"
     assert get_install_marker_path(cfg).exists()

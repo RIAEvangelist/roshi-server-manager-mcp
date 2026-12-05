@@ -410,4 +410,26 @@ def test_alert_coalescing_escalation_and_local_hostnames(tmp_path: Path) -> None
     assert b"\x7f\x00\x00\x01" in resp
 
 
+def test_shared_roshi_tls_ca_and_leaf_sans(tmp_path: Path) -> None:
+    from server_manager_mcp.tls import build_ssl_context, ensure_roshi_tls_certs, install_ca_trust
+
+    cfg = _make_cfg(tmp_path)
+    info = ensure_roshi_tls_certs(cfg, ["roshi.custom.local", "roshi.servers.local"])
+    assert info["ready"] is True
+    assert Path(info["ca_cert_path"]).exists()
+    assert Path(info["leaf_cert_path"]).exists()
+    assert "roshi.servers.local" in info["dns_sans"]
+    assert "roshi.models.local" in info["dns_sans"]
+    assert "roshi.board.local" in info["dns_sans"]
+    assert "roshi.custom.local" in info["dns_sans"]
+    assert "roshi.custom.localhost" in info["dns_sans"]
+
+    ctx, _ = build_ssl_context(cfg, ["roshi.custom.local"])
+    assert ctx is not None
+
+    dry = install_ca_trust(cfg, ["roshi.servers.local"], dry_run=True)
+    assert dry["status"] == "dry_run"
+
+
+
 

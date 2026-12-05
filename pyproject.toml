@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "roshi-server-manager-mcp"
-version = "0.1.1"
+version = "0.1.2"
 description = "Roshi's Server Manager MCP — cross-platform local server & port registry, exposure scanner (local vs intranet vs internet), live network traffic monitor, behavioral threat detector, always-on daemon + web dashboard, and Roshi's Keisaku desktop warning & remediation system."
 readme = "README.md"
 license = "MIT"
@@ -46,6 +46,7 @@ dependencies = [
     "mcp>=2.0.0",
     "psutil>=5.9.0",
     "httpx>=0.27.0",
+    "cryptography>=42.0.0",
 ]
 
 [project.optional-dependencies]

@@ -25,6 +25,7 @@ from .config import ServerManagerConfig, load_config, save_settings
 from .dashboard import DASHBOARD_HTML
 from .db import ServerManagerDB
 from .hostnames import MDNSResponder, collect_hostname_routes, get_hosts_sync_status, sync_hosts_file
+from .tls import build_ssl_context, ensure_roshi_tls_certs, get_ca_trust_status, install_ca_trust
 from .keisaku import (
     find_app_mode_browser,
     get_roshi_speech_status,
@@ -69,10 +70,21 @@ class DaemonCore:
         self._state_cond = threading.Condition()
         self.mdns = MDNSResponder(self._get_local_mdns_hostnames)
         self.port_80_active = False
+        self.port_443_active = False
 
     def _get_local_mdns_hostnames(self) -> set[str]:
         routes = collect_hostname_routes(self.db, daemon_port=self.cfg.daemon_port, port_80_active=self.port_80_active)
         return {r["hostname"].lower() for r in routes if r.get("hostname", "").endswith(".local")}
+
+    def _get_all_tls_hostnames(self) -> list[str]:
+        routes = collect_hostname_routes(self.db, daemon_port=self.cfg.daemon_port, port_80_active=self.port_80_active)
+        out: list[str] = []
+        for r in routes:
+            if r.get("hostname"):
+                out.append(r["hostname"])
+            if r.get("localhost_alias"):
+                out.append(r["localhost_alias"])
+        return out
 
     def run_cycle(self, force_refresh_network: bool = False, emit_popups: bool = True) -> dict[str, Any]:
         self.supervisor.tick_managed_servers()
@@ -151,6 +163,7 @@ class DaemonCore:
                 mdns_active=self.mdns.active,
                 port_80_active=self.port_80_active,
             ),
+            "tls": get_ca_trust_status(self.cfg, port_443_active=self.port_443_active),
             "servers": self.supervisor.list_servers(live_listeners=listeners),
             "scan": scan,
             "traffic": traffic,
@@ -174,6 +187,7 @@ class DaemonCore:
             "desktop_session": st["desktop_session"],
             "speech_status": st["speech_status"],
             "app_browser": st["app_browser"],
+            "tls": st["tls"],
             "config": st["config"],
             "registered_servers_count": len(st["servers"]),
             "open_ports_counts": st["scan"].get("counts", {}),
@@ -444,6 +458,19 @@ def build_http_server(
                 )
                 return
 
+            if path == "/api/v1/tls":
+                self._send_json(get_ca_trust_status(core.cfg, port_443_active=core.port_443_active))
+                return
+
+            if path == "/api/v1/tls/ca.crt":
+                info = ensure_roshi_tls_certs(core.cfg, core._get_all_tls_hostnames())
+                ca_path = Path(info["ca_cert_path"])
+                if ca_path.exists():
+                    self._send_bytes(ca_path.read_bytes(), "application/x-x509-ca-cert")
+                    return
+                self._send_json({"error": "CA cert not available"}, status=404)
+                return
+
             if path == "/api/v1/events":
                 # Server-Sent Events live stream
                 self.send_response(200)
@@ -601,6 +628,26 @@ def build_http_server(
                     )
                     core.notify_state_changed()
                     self._send_json(res)
+                    return
+
+                if path == "/api/v1/tls/trust":
+                    res = install_ca_trust(
+                        core.cfg,
+                        core._get_all_tls_hostnames(),
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    core.notify_state_changed()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/tls/regenerate":
+                    res = ensure_roshi_tls_certs(
+                        core.cfg,
+                        core._get_all_tls_hostnames(),
+                        force_regenerate_leaf=True,
+                    )
+                    core.notify_state_changed()
+                    self._send_json({"status": "regenerated", **res})
                     return
 
                 if path == "/api/v1/daemon/autostart":
@@ -778,6 +825,30 @@ def serve_forever(host: str | None = None, port: int | None = None, require_auth
             core.port_80_active = False
             port80_server = None
 
+    # Opportunistic port-443 HTTPS reverse-proxy listener using one shared Roshi Local Root CA
+    # so `https://roshi.servers.local/` (and every `https://roshi.<service>.local/`) works cleanly!
+    port443_server: ThreadingHTTPServer | None = None
+    if cfg.daemon_port != 443 and not require_auth:
+        try:
+            ssl_ctx, _ = build_ssl_context(core.cfg, core._get_all_tls_hostnames())
+            port443_server = build_http_server(core, host="127.0.0.1", port=443, require_auth=False)
+            port443_server.socket = ssl_ctx.wrap_socket(port443_server.socket, server_side=True)
+            core.port_443_active = True
+            threading.Thread(
+                target=port443_server.serve_forever,
+                kwargs={"poll_interval": 0.5},
+                daemon=True,
+                name="rsm-port443-https",
+            ).start()
+        except Exception:
+            core.port_443_active = False
+            if port443_server is not None:
+                try:
+                    port443_server.server_close()
+                except Exception:
+                    pass
+                port443_server = None
+
     cfg.daemon_pid_path.write_text(str(os.getpid()), encoding="utf-8")
     core.start_monitor()
     try:
@@ -791,6 +862,12 @@ def serve_forever(host: str | None = None, port: int | None = None, require_auth
             try:
                 port80_server.shutdown()
                 port80_server.server_close()
+            except Exception:
+                pass
+        if port443_server is not None:
+            try:
+                port443_server.shutdown()
+                port443_server.server_close()
             except Exception:
                 pass
         try:

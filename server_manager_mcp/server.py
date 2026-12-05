@@ -138,6 +138,20 @@ def manage_local_hostnames(action: str = "list", dry_run: bool = True) -> str:
 
 
 @mcp.tool()
+def manage_local_https(action: str = "status", dry_run: bool = True) -> str:
+    """Inspect, trust, or regenerate the shared Roshi Local Root CA & multi-SAN TLS cert powering HTTPS on port 443 for all `roshi.*.local` domains.
+
+    Actions: status, trust, regenerate.
+    """
+    act = (action or "status").strip().lower()
+    if act == "trust":
+        return _fmt(_client().post("/api/v1/tls/trust", {"dry_run": dry_run}))
+    if act == "regenerate":
+        return _fmt(_client().post("/api/v1/tls/regenerate", {}))
+    return _fmt(_client().get("/api/v1/tls"))
+
+
+@mcp.tool()
 def control_server(server_id: str, action: str = "start", force: bool = False) -> str:
     """Control a registered server: action='start' | 'stop' | 'restart' | 'health' | 'logs' | 'unregister'."""
     act = (action or "").strip().lower()

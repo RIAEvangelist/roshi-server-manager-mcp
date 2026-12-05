@@ -841,9 +841,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
           <div class="card">
             <div class="card-header">
-              <h2>Local Hostnames (roshi.*.local)</h2>
-              <button type="button" class="gold sm" id="btn-sync-hosts">Sync to OS Hosts File</button>
+              <h2>Local Hostnames &amp; Shared Roshi HTTPS (roshi.*.local)</h2>
+              <div class="toolbar">
+                <button type="button" class="gold sm" id="btn-trust-ca">Trust Roshi Local CA</button>
+                <a class="btn sm" href="/api/v1/tls/ca.crt" download="roshi-local-ca.crt" style="text-decoration:none;">Download CA .crt</a>
+                <button type="button" class="sm" id="btn-sync-hosts">Sync Hosts File</button>
+              </div>
             </div>
+            <div id="tls-summary" class="mono muted" style="font-size:12px;margin-bottom:6px;"></div>
             <div id="hostnames-summary" class="mono muted" style="font-size:12px;margin-bottom:10px;"></div>
             <div tabindex="0" role="region" aria-label="Local hostnames table" class="table-wrapper" style="max-block-size:220px;">
               <table>
@@ -1213,7 +1218,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       renderPorts(scan);
       renderTraffic(traffic);
       renderSecurity(alerts, d.allowlist || [], d.intel || {});
-      renderSettingsAndForensics(d.config || {}, d.forensics || [], d.events || [], osNotif, d.speech_status || {}, d.app_browser || {}, d.hostnames || {});
+      renderSettingsAndForensics(d.config || {}, d.forensics || [], d.events || [], osNotif, d.speech_status || {}, d.app_browser || {}, d.hostnames || {}, d.tls || {});
     }
 
     function renderServers(servers, listeners) {
@@ -1453,24 +1458,34 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       `).join('') : `<tr><td colspan="5" class="empty">No allowlist rules yet.</td></tr>`;
     }
 
-    function renderSettingsAndForensics(cfg, forensics, events, osNotif = {}, speech = {}, appBrowser = {}, hostnames = {}) {
+    function renderSettingsAndForensics(cfg, forensics, events, osNotif = {}, speech = {}, appBrowser = {}, hostnames = {}, tls = {}) {
       $('set-os-notif-detail').textContent = osNotif.detail || 'Unknown';
       $('set-os-notif-detail').style.color = (osNotif.dnd_active || osNotif.toasts_enabled === false) ? 'var(--warn)' : 'var(--ok)';
       $('set-app-browser').textContent = appBrowser.available ? `${appBrowser.name} (--app standalone mode ready)` : 'No Chromium browser found (using Tkinter fallback)';
       $('set-speech-status').textContent = speech.detail || 'Checking...';
       $('set-speech-status').style.color = speech.daemon_online ? 'var(--ok)' : (speech.inbox_available ? 'var(--warn)' : 'var(--muted)');
 
+      const httpsTxt = tls.port_443_active ? 'HTTPS :443 ACTIVE' : 'HTTPS :443 off';
+      const trustTxt = tls.trusted ? 'Roshi Local CA: TRUSTED' : 'Roshi Local CA: not yet trusted';
+      $('tls-summary').textContent = `${httpsTxt} · ${trustTxt} · ${tls.detail || ''}`;
+      $('tls-summary').style.color = (tls.port_443_active && tls.trusted) ? 'var(--ok)' : 'var(--gold)';
+
       const routes = hostnames.routes || [];
       const mdnsTxt = hostnames.mdns_active ? 'mDNS (.local): ACTIVE' : 'mDNS: inactive';
-      const p80Txt = hostnames.port_80_active ? 'Port-80 Router: ACTIVE (no port needed!)' : 'Port-80 Router: off (use :8790)';
-      $('hostnames-summary').textContent = `${mdnsTxt} · ${p80Txt} · Hosts file: ${hostnames.synced ? 'synced' : `${(hostnames.missing_hostnames || []).length} pending (optional while mDNS is active)`}`;
-      $('hostnames-tbody').innerHTML = routes.map((r) => `
+      const p80Txt = hostnames.port_80_active ? 'Port-80 Router: ACTIVE' : 'Port-80 Router: off';
+      $('hostnames-summary').textContent = `${mdnsTxt} · ${p80Txt} · Hosts file: ${hostnames.synced ? 'synced' : `${(hostnames.missing_hostnames || []).length} pending`}`;
+      const proto = tls.port_443_active ? 'https' : 'http';
+      $('hostnames-tbody').innerHTML = routes.map((r) => {
+        const cleanUrl = (tls.port_443_active || hostnames.port_80_active) ? `${proto}://${r.hostname}/` : (r.url || '');
+        const cleanAlias = (tls.port_443_active || hostnames.port_80_active) ? `${proto}://${r.localhost_alias}/` : (r.zero_config_url || '');
+        return `
         <tr>
-          <td class="mono">${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener" style="color:var(--gold);font-weight:700;">${esc(r.hostname)}</a>` : `<strong style="color:var(--gold)">${esc(r.hostname)}</strong>`}</td>
-          <td class="mono">${r.zero_config_url ? `<a href="${esc(r.zero_config_url)}" target="_blank" rel="noopener" style="color:var(--accent);">${esc(r.localhost_alias)}</a>` : esc(r.localhost_alias)}</td>
+          <td class="mono">${cleanUrl ? `<a href="${esc(cleanUrl)}" target="_blank" rel="noopener" style="color:var(--gold);font-weight:700;">${esc(cleanUrl)}</a>` : `<strong style="color:var(--gold)">${esc(r.hostname)}</strong>`}</td>
+          <td class="mono">${cleanAlias ? `<a href="${esc(cleanAlias)}" target="_blank" rel="noopener" style="color:var(--accent);">${esc(r.localhost_alias)}</a>` : esc(r.localhost_alias)}</td>
           <td class="mono">${r.port ? `:${esc(r.port)}` : '-'}</td>
         </tr>
-      `).join('');
+      `;
+      }).join('');
 
       if (!document.activeElement || !document.activeElement.closest('#settings-form')) {
         $('set-popup').checked = !!cfg.popup_alerts_enabled;
@@ -1770,6 +1785,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         } else {
           alert(res.error || 'Could not reach Roshi Speech MCP daemon.');
         }
+      } catch (e) { alert(e.message); }
+    });
+
+    $('btn-trust-ca').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/v1/tls/trust', { method: 'POST', body: JSON.stringify({ dry_run: false }) });
+        alert(`Roshi Local CA: ${res.status}${res.system_command ? `\\n\\nSystem store command:\\n${res.system_command}` : ''}`);
+        await refreshNow();
       } catch (e) { alert(e.message); }
     });
 

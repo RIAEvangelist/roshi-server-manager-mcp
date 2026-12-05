@@ -18,6 +18,7 @@ REQUIREMENTS = [
     "mcp>=2.0.0",
     "psutil>=5.9.0",
     "httpx>=0.27.0",
+    "cryptography>=42.0.0",
 ]
 
 

@@ -277,21 +277,34 @@ def _run_quiet(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
         return (-1, "", str(exc))
 
 
+def _get_ca_sha1_thumbprint(ca_crt: Path) -> str:
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+
+        cert = x509.load_pem_x509_certificate(ca_crt.read_bytes())
+        return cert.fingerprint(hashes.SHA1()).hex().lower()
+    except Exception:
+        return ""
+
+
 def get_ca_trust_status(cfg: ServerManagerConfig, *, port_443_active: bool = False) -> dict[str, Any]:
-    """Check whether the shared Roshi Local Root CA is currently trusted by the OS trust store."""
+    """Check whether the exact current shared Roshi Local Root CA is trusted by the OS trust store."""
     certs_dir = get_certs_dir(cfg)
     ca_crt = certs_dir / "roshi-local-ca.crt"
     leaf_crt = certs_dir / "roshi-local-leaf.crt"
     sys_name = platform.system().lower()
     trusted = False
     detail = "CA certificate not generated yet."
+    thumbprint = _get_ca_sha1_thumbprint(ca_crt) if ca_crt.exists() else ""
 
     if ca_crt.exists():
         if sys_name == "windows":
-            rc_user, out_user, _ = _run_quiet(["certutil", "-user", "-verifystore", "Root", CA_COMMON_NAME], timeout=5.0)
-            trusted_user = rc_user == 0 and CA_COMMON_NAME.lower() in out_user.lower()
-            rc_mach, out_mach, _ = _run_quiet(["certutil", "-verifystore", "Root", CA_COMMON_NAME], timeout=5.0)
-            trusted_mach = rc_mach == 0 and CA_COMMON_NAME.lower() in out_mach.lower()
+            query = thumbprint or CA_COMMON_NAME
+            rc_user, out_user, _ = _run_quiet(["certutil", "-user", "-verifystore", "Root", query], timeout=5.0)
+            trusted_user = rc_user == 0 and (thumbprint in out_user.replace(" ", "").lower() if thumbprint else CA_COMMON_NAME.lower() in out_user.lower())
+            rc_mach, out_mach, _ = _run_quiet(["certutil", "-verifystore", "Root", query], timeout=5.0)
+            trusted_mach = rc_mach == 0 and (thumbprint in out_mach.replace(" ", "").lower() if thumbprint else CA_COMMON_NAME.lower() in out_mach.lower())
             trusted = trusted_user or trusted_mach
             if trusted_mach:
                 detail = "Trusted in Windows LocalMachine Root Store (all browsers, Antigravity, PowerShell, local apps)."

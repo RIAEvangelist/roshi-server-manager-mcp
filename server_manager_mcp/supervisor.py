@@ -19,6 +19,7 @@ from .avatars import auto_match_avatar, resolve_avatar_url
 from .config import ServerManagerConfig
 from .db import ServerManagerDB
 from .hostnames import localhost_alias_for, normalize_local_hostname
+from .tls import build_client_ssl_context
 
 
 class ServerSupervisor:
@@ -38,9 +39,9 @@ class ServerSupervisor:
         item["local_hostname"] = hn
         item["localhost_alias"] = localhost_alias_for(hn) if hn else ""
         if item.get("port") and hn:
-            item["hostname_url"] = f"http://{hn}:{int(item['port'])}/"
-            item["proxy_url"] = f"http://{hn}:{self.cfg.daemon_port}/"
-            item["zero_config_url"] = f"http://{item['localhost_alias']}:{int(item['port'])}/"
+            item["hostname_url"] = f"https://{hn}/"
+            item["proxy_url"] = f"https://{hn}/"
+            item["zero_config_url"] = f"https://{item['localhost_alias']}/"
         else:
             item["hostname_url"] = ""
             item["proxy_url"] = ""
@@ -359,8 +360,9 @@ class ServerSupervisor:
         if health_url:
             try:
                 t0 = time.time()
-                is_local = any(h in health_url for h in ("127.0.0.1", "localhost", "[::1]"))
-                with httpx.Client(timeout=3.0, trust_env=not is_local) as client:
+                is_local = any(h in health_url for h in ("127.0.0.1", "localhost", "[::1]", ".local"))
+                verify = build_client_ssl_context(self.cfg) if is_local else True
+                with httpx.Client(timeout=3.0, trust_env=not is_local, verify=verify) as client:
                     r = client.get(health_url)
                 return {
                     "server_id": server_id,

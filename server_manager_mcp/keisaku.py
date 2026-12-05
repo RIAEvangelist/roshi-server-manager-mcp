@@ -22,6 +22,7 @@ import psutil
 from .config import ServerManagerConfig
 from .db import ServerManagerDB
 from .platform_net import apply_firewall_block, build_firewall_block_commands
+from .tls import build_client_ssl_context
 
 
 def capture_forensic_snapshot(
@@ -341,10 +342,14 @@ def _read_speech_daemon_info(cfg: ServerManagerConfig) -> dict[str, Any]:
             info = {}
     host = info.get("host") or "127.0.0.1"
     port = info.get("port") or 8765
-    url = f"http://{host}:{port}" if info else cfg.speech_daemon_url.rstrip("/")
+    canonical_url = (cfg.speech_daemon_url or "https://roshi.speech.local").rstrip("/")
+    if canonical_url in ("http://127.0.0.1:8765", "http://localhost:8765"):
+        canonical_url = "https://roshi.speech.local"
+    fallback_url = f"http://{host}:{port}"
     watch_dir = Path(info.get("watch_dir") or (Path.home() / "RoshiSpeech" / "inbox"))
     return {
-        "url": url,
+        "url": canonical_url,
+        "fallback_url": fallback_url,
         "token": info.get("token") or "",
         "require_auth": bool(info.get("require_auth")),
         "watch_dir": watch_dir,
@@ -367,19 +372,24 @@ def get_roshi_speech_status(cfg: ServerManagerConfig) -> dict[str, Any]:
         "chime_only": cfg.speech_chime_only,
         "detail": "",
     }
-    try:
-        with httpx.Client(timeout=1.2, trust_env=False) as client:
-            r = client.get(f"{disc['url']}/health")
-            if r.status_code == 200:
-                data = r.json()
-                if isinstance(data, dict) and data.get("status") == "ok" and "playback" in data:
-                    status["daemon_online"] = True
-                    status["kokoro_warm"] = bool(data.get("kokoro_warm"))
-                    status["qwen_warm"] = bool(data.get("qwen_warm"))
-                    status["detail"] = f"Connected to Roshi Speech MCP daemon at {disc['url']}"
-                    return status
-    except Exception:
-        pass
+    verify = build_client_ssl_context(cfg)
+    candidates = [disc["url"]]
+    if disc["fallback_url"] not in candidates:
+        candidates.append(disc["fallback_url"])
+    for base in candidates:
+        try:
+            with httpx.Client(timeout=1.2, trust_env=False, verify=verify) as client:
+                r = client.get(f"{base}/health")
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict) and data.get("status") == "ok" and "playback" in data:
+                        status["daemon_online"] = True
+                        status["kokoro_warm"] = bool(data.get("kokoro_warm"))
+                        status["qwen_warm"] = bool(data.get("qwen_warm"))
+                        status["detail"] = f"Connected to Roshi Speech MCP daemon at {disc['url']}"
+                        return status
+        except Exception:
+            continue
 
     if status["inbox_available"]:
         status["detail"] = f"Speech HTTP daemon offline; inbox drop-folder available at {disc['watch_dir']} (start Roshi Speech daemon via manage_trigger_daemon(action='start'))."
@@ -415,15 +425,20 @@ def notify_roshi_speech(
         payload["voice_profile"] = cfg.speech_voice_profile
 
     headers = {"Authorization": f"Bearer {disc['token']}"} if (disc["require_auth"] and disc["token"]) else {}
-    try:
-        with httpx.Client(timeout=4.0, trust_env=False) as client:
-            r = client.post(f"{disc['url']}/notify", json=payload, headers=headers)
-            if r.status_code == 200:
-                return {"sent": True, "method": "roshi_speech_http", "url": disc["url"], "response": r.json()}
-    except Exception as exc:
-        err_msg = str(exc)
-    else:
-        err_msg = f"HTTP {r.status_code}"
+    verify = build_client_ssl_context(cfg)
+    err_msg = "unreachable"
+    candidates = [disc["url"]]
+    if disc["fallback_url"] not in candidates:
+        candidates.append(disc["fallback_url"])
+    for base in candidates:
+        try:
+            with httpx.Client(timeout=4.0, trust_env=False, verify=verify) as client:
+                r = client.post(f"{base}/notify", json=payload, headers=headers)
+                if r.status_code == 200:
+                    return {"sent": True, "method": "roshi_speech_http", "url": disc["url"], "response": r.json()}
+                err_msg = f"HTTP {r.status_code}"
+        except Exception as exc:
+            err_msg = str(exc)
 
     # Fallback: write JSON trigger into Roshi Speech inbox drop-folder if present
     inbox = disc["watch_dir"]
@@ -898,7 +913,7 @@ def trigger_blatant_alert(
             name="rsm-speech-notify",
         ).start()
 
-    # Best-effort broadcast to Roshi's Agent Board (http://127.0.0.1:8785 / roshi.board.local)
+    # Best-effort broadcast to Roshi's Agent Board (https://roshi.board.local)
     # so peer threads, projects, Hermes/Codex/Antigravity agents, and remote sync boards stay informed.
     if not is_test:
         threading.Thread(
@@ -919,32 +934,38 @@ def trigger_blatant_alert(
 
 def _notify_roshi_agent_board(alert: dict[str, Any]) -> None:
     """Publish a non-blocking security alert to Roshi's Agent Board when running locally."""
-    board_url = os.environ.get("ROSHI_AGENT_BOARD_URL", "http://127.0.0.1:8785").rstrip("/")
-    try:
-        with httpx.Client(timeout=1.5, trust_env=False) as client:
-            h = client.get(f"{board_url}/api/health")
-            if h.status_code != 200:
+    primary_url = os.environ.get("ROSHI_AGENT_BOARD_URL", "https://roshi.board.local").rstrip("/")
+    candidates = [primary_url]
+    if "http://127.0.0.1:8785" not in candidates:
+        candidates.append("http://127.0.0.1:8785")
+    verify = build_client_ssl_context()
+    for board_url in candidates:
+        try:
+            with httpx.Client(timeout=1.5, trust_env=False, verify=verify) as client:
+                h = client.get(f"{board_url}/api/health")
+                if h.status_code != 200:
+                    continue
+                sev = (alert.get("severity") or "medium").lower()
+                prio = "urgent" if sev == "critical" else ("high" if sev == "high" else "normal")
+                client.post(
+                    f"{board_url}/api/messages",
+                    json={
+                        "scope": "channel",
+                        "channel_name": "announcements",
+                        "topic": "security.keisaku_alert",
+                        "priority": prio,
+                        "subject": f"[Keisaku {sev.upper()}] {alert.get('title', 'Security alert')}",
+                        "body": (
+                            f"{alert.get('summary', '')}\n"
+                            f"Process: {alert.get('process_name', 'unknown')} (PID {alert.get('pid', '?')}) | "
+                            f"Endpoint: {alert.get('local_addr', '-')}:{alert.get('local_port', '-')} -> "
+                            f"{alert.get('remote_addr', '-')}:{alert.get('remote_port', '-')}"
+                        ),
+                    },
+                )
                 return
-            sev = (alert.get("severity") or "medium").lower()
-            prio = "urgent" if sev == "critical" else ("high" if sev == "high" else "normal")
-            client.post(
-                f"{board_url}/api/messages",
-                json={
-                    "scope": "channel",
-                    "channel_name": "announcements",
-                    "topic": "security.keisaku_alert",
-                    "priority": prio,
-                    "subject": f"[Keisaku {sev.upper()}] {alert.get('title', 'Security alert')}",
-                    "body": (
-                        f"{alert.get('summary', '')}\n"
-                        f"Process: {alert.get('process_name', 'unknown')} (PID {alert.get('pid', '?')}) | "
-                        f"Endpoint: {alert.get('local_addr', '-')}:{alert.get('local_port', '-')} -> "
-                        f"{alert.get('remote_addr', '-')}:{alert.get('remote_port', '-')}"
-                    ),
-                },
-            )
-    except Exception:
-        pass
+        except Exception:
+            continue
 
 
 def send_os_toast_notification(alert: dict[str, Any]) -> str:
@@ -1278,24 +1299,32 @@ def run_keisaku_popup_window(alert: dict[str, Any], daemon_url: str, token: str 
 
         def _worker() -> None:
             headers = {"Authorization": f"Bearer {token}"} if token else {}
-            try:
-                with httpx.Client(timeout=8.0, trust_env=False) as client:
-                    resp = client.post(
-                        f"{daemon_url.rstrip('/')}/api/v1/alerts/{alert['alert_id']}/resolve",
-                        json={"decision": decision, "block_firewall": bool(fw_var.get()), "dry_run": False},
-                        headers=headers,
+            verify = build_client_ssl_context()
+            urls = [daemon_url.rstrip("/")]
+            if "http://127.0.0.1:8790" not in urls:
+                urls.append("http://127.0.0.1:8790")
+            ok = False
+            msg = "Could not reach daemon"
+            for base in urls:
+                try:
+                    with httpx.Client(timeout=8.0, trust_env=False, verify=verify) as client:
+                        resp = client.post(
+                            f"{base}/api/v1/alerts/{alert['alert_id']}/resolve",
+                            json={"decision": decision, "block_firewall": bool(fw_var.get()), "dry_run": False},
+                            headers=headers,
+                        )
+                    ok = resp.status_code < 400
+                    msg = (
+                        "Keisaku struck! Forensic snapshot captured."
+                        if decision == "strike"
+                        else ("Allowed to pass (snoozed)." if decision == "pass" else "Marked not a threat & allowlisted.")
                     )
-                ok = resp.status_code < 400
-                msg = (
-                    "Keisaku struck! Forensic snapshot captured."
-                    if decision == "strike"
-                    else ("Allowed to pass (snoozed)." if decision == "pass" else "Marked not a threat & allowlisted.")
-                )
-                if not ok:
-                    msg = f"Daemon returned {resp.status_code}: {resp.text[:140]}"
-            except Exception as exc:
-                ok = False
-                msg = f"Could not reach daemon: {exc}"
+                    if not ok:
+                        msg = f"Daemon returned {resp.status_code}: {resp.text[:140]}"
+                    break
+                except Exception as exc:
+                    ok = False
+                    msg = f"Could not reach daemon: {exc}"
 
             def _finish() -> None:
                 status_var.set(msg)
@@ -1421,7 +1450,7 @@ def run_keisaku_popup_window(alert: dict[str, Any], daemon_url: str, token: str 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Roshi's Keisaku Desktop Alert Popup")
     parser.add_argument("--alert-file", required=True)
-    parser.add_argument("--daemon-url", default="http://127.0.0.1:8790")
+    parser.add_argument("--daemon-url", default="https://roshi.servers.local")
     args = parser.parse_args()
 
     p = Path(args.alert_file)

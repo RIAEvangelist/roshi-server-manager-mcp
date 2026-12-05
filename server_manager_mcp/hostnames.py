@@ -29,6 +29,8 @@ CANONICAL_ROSHI_HOSTNAMES: dict[str, str] = {
     "roshi-transcription-mcp": "roshi.transcription.local",
     "roshi-diarization-mcp": "roshi.diarization.local",
     "roshi-agent-board-mcp": "roshi.board.local",
+    "roshi-environment-mcp": "roshi.env.local",
+    "roshi-one-legal-mcp": "roshi.onelegal.local",
 }
 
 
@@ -78,7 +80,7 @@ def localhost_alias_for(hostname: str) -> str:
 
 def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790, port_80_active: bool = False) -> list[dict[str, Any]]:
     """Return all registered local hostname routes (including Server Manager & canonical Roshi services)."""
-    port_suffix = "" if port_80_active else f":{int(daemon_port)}"
+    _ = port_80_active  # canonical route URLs always use https://<hostname>/
     routes: list[dict[str, Any]] = [
         {
             "server_id": "roshi-server-manager",
@@ -87,8 +89,8 @@ def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790, port_8
             "localhost_alias": "roshi.servers.localhost",
             "target_host": "127.0.0.1",
             "port": int(daemon_port),
-            "url": f"http://roshi.servers.local{port_suffix}/",
-            "zero_config_url": f"http://roshi.servers.localhost{port_suffix}/",
+            "url": "https://roshi.servers.local/",
+            "zero_config_url": "https://roshi.servers.localhost/",
             "builtin": True,
         }
     ]
@@ -109,19 +111,22 @@ def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790, port_8
                 if (srv.get("bind_host") in ("", "0.0.0.0", "::", "*", "localhost", "127.0.0.1"))
                 else srv["bind_host"],
                 "port": int(port) if port else None,
-                "url": f"http://{hn}{port_suffix}/" if port else "",
-                "direct_url": f"http://{hn}:{int(port)}/" if port else "",
-                "zero_config_url": f"http://{localhost_alias_for(hn)}{port_suffix}/" if port else "",
+                "url": f"https://{hn}/" if port else "",
+                "direct_url": f"https://{hn}/" if port else "",
+                "zero_config_url": f"https://{localhost_alias_for(hn)}/" if port else "",
                 "builtin": False,
             }
         )
 
     # Also provide built-in fallback routes for well-known sibling Roshi local daemons
-    # so http://roshi.models.local/, http://roshi.board.local/, http://roshi.speech.local/ work automatically!
+    # so https://roshi.models.local/, https://roshi.board.local/, https://roshi.speech.local/,
+    # https://roshi.env.local/, and https://roshi.onelegal.local/ work automatically!
     builtin_siblings = (
         ("roshi-model-manager-mcp", "Roshi's Model Manager", "roshi.models.local", 8780),
         ("roshi-agent-board-mcp", "Roshi's Agent Board", "roshi.board.local", 8785),
         ("roshi-speech-mcp", "Roshi's Speech MCP", "roshi.speech.local", 8765),
+        ("roshi-environment-mcp", "Roshi's Environment Manager", "roshi.env.local", 8795),
+        ("roshi-one-legal-mcp", "Roshi's One Legal MCP", "roshi.onelegal.local", 8794),
     )
     for sid, sname, shost, sport in builtin_siblings:
         if shost in seen:
@@ -135,9 +140,9 @@ def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790, port_8
                 "localhost_alias": localhost_alias_for(shost),
                 "target_host": "127.0.0.1",
                 "port": sport,
-                "url": f"http://{shost}{port_suffix}/",
-                "direct_url": f"http://{shost}:{sport}/",
-                "zero_config_url": f"http://{localhost_alias_for(shost)}{port_suffix}/",
+                "url": f"https://{shost}/",
+                "direct_url": f"https://{shost}/",
+                "zero_config_url": f"https://{localhost_alias_for(shost)}/",
                 "builtin": False,
                 "fallback_route": True,
             }

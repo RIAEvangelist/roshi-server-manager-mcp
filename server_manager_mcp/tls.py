@@ -75,6 +75,10 @@ def ensure_roshi_tls_certs(
         "roshi.messages.localhost",
         "roshi.transcription.local",
         "roshi.transcription.localhost",
+        "roshi.env.local",
+        "roshi.env.localhost",
+        "roshi.onelegal.local",
+        "roshi.onelegal.localhost",
     }
     for hn in hostnames:
         clean = (hn or "").strip().lower()
@@ -264,6 +268,23 @@ def build_ssl_context(cfg: ServerManagerConfig, hostnames: list[str] | set[str])
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(certfile=info["leaf_cert_path"], keyfile=info["leaf_key_path"])
     return (ctx, info)
+
+
+def build_client_ssl_context(cfg: ServerManagerConfig | None = None) -> ssl.SSLContext | bool:
+    """Return a client SSLContext trusting both system CAs and the shared Roshi Local Root CA if present."""
+    candidates: list[Path] = []
+    if cfg is not None:
+        candidates.append(cfg.state_dir / "certs" / "roshi-local-ca.crt")
+    candidates.append(Path.home() / ".roshi-server-manager-mcp" / "certs" / "roshi-local-ca.crt")
+    for ca_path in candidates:
+        if ca_path.exists():
+            try:
+                ctx = ssl.create_default_context()
+                ctx.load_verify_locations(cafile=str(ca_path))
+                return ctx
+            except Exception:
+                continue
+    return True
 
 
 def _run_quiet(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:

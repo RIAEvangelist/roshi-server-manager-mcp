@@ -26,7 +26,7 @@ from .dashboard import DASHBOARD_HTML
 from .db import ServerManagerDB
 from .hostnames import MDNSResponder, collect_hostname_routes, get_hosts_sync_status, sync_hosts_file
 from .installer import run_ecosystem_install
-from .tls import build_ssl_context, ensure_roshi_tls_certs, get_ca_trust_status, install_ca_trust
+from .tls import build_client_ssl_context, build_ssl_context, ensure_roshi_tls_certs, get_ca_trust_status, install_ca_trust
 from .keisaku import (
     find_app_mode_browser,
     get_roshi_speech_status,
@@ -257,13 +257,18 @@ def build_http_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _check_auth(self) -> bool:
+        def _check_auth(self, *, head_only: bool = False) -> bool:
             if not (require_auth or (token and bind_host not in ("127.0.0.1", "localhost", "::1"))):
                 return True
             hdr = self.headers.get("Authorization", "")
             if hdr == f"Bearer {token}":
                 return True
-            self._send_json({"error": "Unauthorized"}, status=401)
+            if head_only:
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._send_json({"error": "Unauthorized"}, status=401)
             return False
 
         def _read_json(self) -> dict[str, Any]:
@@ -312,19 +317,72 @@ def build_http_server(
             try:
                 with httpx.Client(timeout=15.0, trust_env=False, follow_redirects=False) as client:
                     resp = client.request(method, upstream_url, content=body, headers=fwd_headers)
+                    if method == "HEAD" and resp.status_code in (405, 501):
+                        resp = client.request("GET", upstream_url, headers=fwd_headers)
                 self.send_response(resp.status_code)
                 for hk, hv in resp.headers.items():
                     if hk.lower() not in ("transfer-encoding", "connection", "content-encoding", "content-length"):
                         self.send_header(hk, hv)
-                self.send_header("Content-Length", str(len(resp.content)))
-                self.end_headers()
-                self.wfile.write(resp.content)
+                if method == "HEAD":
+                    clen = resp.headers.get("content-length") or str(len(resp.content))
+                    self.send_header("Content-Length", clen)
+                    self.end_headers()
+                else:
+                    self.send_header("Content-Length", str(len(resp.content)))
+                    self.end_headers()
+                    self.wfile.write(resp.content)
             except Exception as exc:
-                self._send_json(
-                    {"error": f"Upstream '{target['name']}' ({target['hostname']} -> :{target['port']}) unreachable: {exc}"},
-                    status=502,
-                )
+                if method == "HEAD":
+                    self.send_response(502)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._send_json(
+                        {"error": f"Upstream '{target['name']}' ({target['hostname']} -> :{target['port']}) unreachable: {exc}"},
+                        status=502,
+                    )
             return True
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            if self._maybe_proxy_by_hostname("HEAD"):
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+
+            if path in ("/", "/index.html"):
+                data = DASHBOARD_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+
+            if path == "/api/v1/health":
+                if not self._check_auth(head_only=True):
+                    return
+                data = json.dumps({"status": "ok", "pid": os.getpid(), "version": "0.1.0"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+
+            if path in ("/assets/logo.png", "/assets/logo.svg"):
+                fname = path.rsplit("/", 1)[-1]
+                logo = ASSETS_DIR / fname
+                if logo.exists():
+                    ctype = "image/png" if fname.endswith(".png") else "image/svg+xml"
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(logo.stat().st_size))
+                    self.end_headers()
+                    return
+
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
             if self._maybe_proxy_by_hostname("GET"):
@@ -347,7 +405,7 @@ def build_http_server(
                         status=404,
                     )
                     return
-                html_doc = render_keisaku_standalone_html(alert, core.cfg.daemon_base_url)
+                html_doc = render_keisaku_standalone_html(alert, core.cfg.dashboard_url)
                 self._send_bytes(html_doc.encode("utf-8"), "text/html; charset=utf-8")
                 return
 
@@ -706,6 +764,8 @@ def build_http_server(
                 self._send_json({"error": str(exc)}, status=500)
 
         def do_DELETE(self) -> None:  # noqa: N802
+            if self._maybe_proxy_by_hostname("DELETE"):
+                return
             if not self._check_auth():
                 return
             parsed = urllib.parse.urlparse(self.path)
@@ -741,20 +801,26 @@ def build_http_server(
 
 def is_daemon_running(cfg: ServerManagerConfig) -> tuple[bool, dict[str, Any]]:
     headers = {"Authorization": f"Bearer {cfg.daemon_token}"} if cfg.daemon_token else {}
-    try:
-        with httpx.Client(timeout=1.5, trust_env=False) as client:
-            r = client.get(f"{cfg.daemon_base_url}/api/v1/health", headers=headers)
-            if r.status_code == 200:
-                return (True, r.json())
-    except Exception:
-        pass
+    verify = build_client_ssl_context(cfg)
+    urls = [cfg.daemon_base_url.rstrip("/")]
+    lb = cfg.daemon_loopback_url.rstrip("/")
+    if lb not in urls:
+        urls.append(lb)
+    for base in urls:
+        try:
+            with httpx.Client(timeout=1.5, trust_env=False, verify=verify) as client:
+                r = client.get(f"{base}/api/v1/health", headers=headers)
+                if r.status_code == 200:
+                    return (True, r.json())
+        except Exception:
+            continue
     return (False, {})
 
 
 def start_daemon_background(cfg: ServerManagerConfig, wait_sec: float = 8.0) -> dict[str, Any]:
     up, info = is_daemon_running(cfg)
     if up:
-        return {"status": "already_running", "dashboard_url": cfg.daemon_base_url, **info}
+        return {"status": "already_running", "dashboard_url": cfg.dashboard_url, **info}
 
     cfg.ensure_dirs()
     log_path = cfg.logs_dir / "daemon.log"
@@ -802,13 +868,13 @@ def start_daemon_background(cfg: ServerManagerConfig, wait_sec: float = 8.0) -> 
     while time.time() < deadline:
         up, info = is_daemon_running(cfg)
         if up:
-            return {"status": "started", "pid": info.get("pid", proc.pid), "dashboard_url": cfg.daemon_base_url, "log_path": str(log_path)}
+            return {"status": "started", "pid": info.get("pid", proc.pid), "dashboard_url": cfg.dashboard_url, "log_path": str(log_path)}
         time.sleep(0.25)
 
     return {
         "status": "starting_timeout",
         "pid": proc.pid,
-        "dashboard_url": cfg.daemon_base_url,
+        "dashboard_url": cfg.dashboard_url,
         "log_path": str(log_path),
     }
 
@@ -818,10 +884,17 @@ def stop_daemon_background(cfg: ServerManagerConfig) -> dict[str, Any]:
     if not up:
         return {"status": "not_running"}
     headers = {"Authorization": f"Bearer {cfg.daemon_token}"} if cfg.daemon_token else {}
-    try:
-        with httpx.Client(timeout=2.5, trust_env=False) as client:
-            client.post(f"{cfg.daemon_base_url}/api/v1/daemon/shutdown", headers=headers)
-    except Exception:
+    verify = build_client_ssl_context(cfg)
+    shutdown_sent = False
+    for base in (cfg.daemon_base_url.rstrip("/"), cfg.daemon_loopback_url.rstrip("/")):
+        try:
+            with httpx.Client(timeout=2.5, trust_env=False, verify=verify) as client:
+                client.post(f"{base}/api/v1/daemon/shutdown", headers=headers)
+            shutdown_sent = True
+            break
+        except Exception:
+            continue
+    if not shutdown_sent:
         pid = info.get("pid")
         if pid and psutil.pid_exists(int(pid)):
             try:
@@ -935,7 +1008,7 @@ def main() -> int:
         return 0
     if args.cmd == "status":
         up, info = is_daemon_running(cfg)
-        print(json.dumps({"running": up, "dashboard_url": cfg.daemon_base_url, **info}, indent=2))
+        print(json.dumps({"running": up, "dashboard_url": cfg.dashboard_url, **info}, indent=2))
         return 0
     return 0
 

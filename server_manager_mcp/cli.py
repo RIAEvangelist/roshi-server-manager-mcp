@@ -115,12 +115,10 @@ def main() -> int:
         start_daemon_background(cfg)
         trust = get_ca_trust_status(cfg)
         hosts = get_hosts_sync_status(ServerManagerDB(cfg.db_path), daemon_port=cfg.daemon_port)
-        if trust.get("trusted") and hosts.get("synced"):
-            url = "https://roshi.servers.local/"
-        elif trust.get("trusted"):
+        if trust.get("trusted") and not hosts.get("synced"):
             url = "https://roshi.servers.localhost/"
         else:
-            url = cfg.daemon_base_url
+            url = cfg.dashboard_url
         print(url)
         webbrowser.open(url)
         return 0
@@ -134,7 +132,7 @@ def main() -> int:
             print(json.dumps(start_daemon_background(cfg), indent=2))
         elif args.action == "status":
             up, info = is_daemon_running(cfg)
-            print(json.dumps({"running": up, "dashboard_url": cfg.daemon_base_url, **info}, indent=2))
+            print(json.dumps({"running": up, "dashboard_url": cfg.dashboard_url, **info}, indent=2))
         elif args.action == "install-autostart":
             print(json.dumps(install_os_autostart(cfg), indent=2))
         elif args.action == "remove-autostart":

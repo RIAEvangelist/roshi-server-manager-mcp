@@ -4,7 +4,7 @@
 
 **Cross-platform (Windows, macOS, Linux) local server & port manager, `roshi.<service>.local` hostname router, exposure scanner, live network traffic monitor, behavioral threat detector, and Roshi's Keisaku warning & remediation guardian.**
 
-Built with **first-class support for Hermes, OpenClaw, goose, Cline, Continue, VS Code / GitHub Copilot, Ollama / local open-source AI stacks, Antigravity, Codex, and Claude Code** — exposing standard `stdio` MCP (`bootstrap_mcp.py`), a standalone CLI (`roshi-servers`), and a localhost REST + SSE API (`http://127.0.0.1:8790` / `roshi.servers.local`) with zero vendor lock-in. Integrates natively with **Roshi's Agent Board** (`roshi.board.local` / `http://127.0.0.1:8785`), **Roshi's Speech MCP** (`roshi.speech.local`), and **Roshi's Model Manager** (`roshi.models.local`).
+Built with **first-class support for Hermes, OpenClaw, goose, Cline, Continue, VS Code / GitHub Copilot, Ollama / local open-source AI stacks, Antigravity, Codex, and Claude Code** — exposing standard `stdio` MCP (`bootstrap_mcp.py`), a standalone CLI (`roshi-servers`), and a local HTTPS REST + SSE API (`https://roshi.servers.local`) with zero vendor lock-in. Integrates natively with **Roshi's Agent Board** (`https://roshi.board.local`), **Roshi's Speech MCP** (`https://roshi.speech.local`), **Roshi's Model Manager** (`https://roshi.models.local`), **Roshi's Environment Manager** (`https://roshi.env.local`), and **Roshi's One Legal MCP** (`https://roshi.onelegal.local`).
 
 ## What It Does
 
@@ -61,8 +61,10 @@ Installing `roshi-server-manager-mcp` (via `setup.ps1`, `setup.sh`, or zero-touc
   - `https://roshi.models.local/` (`https://roshi.models.localhost/`)
   - `https://roshi.board.local/` (`https://roshi.board.localhost/`)
   - `https://roshi.speech.local/` (`https://roshi.speech.localhost/`)
+  - `https://roshi.env.local/` (`https://roshi.env.localhost/`)
+  - `https://roshi.onelegal.local/` (`https://roshi.onelegal.localhost/`)
 - Re-run anytime via `roshi-servers setup`, `manage_local_https(action="setup", dry_run=False)`, or **Settings & Forensics → 1-Click HTTPS + `.local` Setup**.
-- Direct fallback dashboard URL: **`http://127.0.0.1:8790/`**.
+- Canonical HTTPS dashboard URL: **`https://roshi.servers.local/`** (zero-admin alias: **`https://roshi.servers.localhost/`**).
 
 ### Enable Always-On Login Autostart
 - Via Dashboard: **Settings & Forensics → Enable OS Login Autostart**

@@ -10,6 +10,8 @@ from typing import Any
 
 DEFAULT_DAEMON_HOST = "127.0.0.1"
 DEFAULT_DAEMON_PORT = 8790
+CANONICAL_DAEMON_URL = "https://roshi.servers.local"
+CANONICAL_DASHBOARD_URL = "https://roshi.servers.local/"
 
 EXPOSURE_LEVELS = ("local_only", "intranet", "exposed_internet")
 TRAFFIC_SCOPES = ("local", "intranet", "internet")
@@ -27,7 +29,7 @@ class ServerManagerConfig:
     popup_alerts_enabled: bool = True
     popup_mode: str = "standalone_browser"  # standalone_browser | tkinter | both | dashboard_only
     speech_alerts_enabled: bool = False
-    speech_daemon_url: str = "http://127.0.0.1:8765"
+    speech_daemon_url: str = "https://roshi.speech.local"
     speech_profile: str = "fast"  # fast | quality | instant
     speech_voice_profile: str = ""
     speech_chime: str = "alert"
@@ -71,6 +73,17 @@ class ServerManagerConfig:
 
     @property
     def daemon_base_url(self) -> str:
+        """Canonical HTTPS base URL for Roshi's Server Manager."""
+        return CANONICAL_DAEMON_URL
+
+    @property
+    def dashboard_url(self) -> str:
+        """Canonical HTTPS dashboard URL for Roshi's Server Manager."""
+        return CANONICAL_DASHBOARD_URL
+
+    @property
+    def daemon_loopback_url(self) -> str:
+        """Internal loopback fallback URL used silently if HTTPS proxy is not yet active."""
         host = "127.0.0.1" if self.daemon_host in ("0.0.0.0", "::", "") else self.daemon_host
         return f"http://{host}:{self.daemon_port}"
 
@@ -91,6 +104,7 @@ class ServerManagerConfig:
             "daemon_host": self.daemon_host,
             "daemon_port": self.daemon_port,
             "daemon_base_url": self.daemon_base_url,
+            "dashboard_url": self.dashboard_url,
             "daemon_auth_enabled": bool(self.daemon_token),
             "scan_interval_sec": self.scan_interval_sec,
             "popup_alerts_enabled": self.popup_alerts_enabled,
@@ -164,6 +178,9 @@ def load_config() -> ServerManagerConfig:
     if env_popups := os.environ.get("ROSHI_SERVER_POPUP_ALERTS"):
         cfg.popup_alerts_enabled = env_popups.strip().lower() not in ("0", "false", "no", "off")
 
+    if cfg.speech_daemon_url.rstrip("/") in ("http://127.0.0.1:8765", "http://localhost:8765"):
+        cfg.speech_daemon_url = "https://roshi.speech.local"
+
     return cfg
 
 
@@ -207,4 +224,7 @@ def save_settings(cfg: ServerManagerConfig, updates: dict[str, Any]) -> ServerMa
 
     cfg.ensure_dirs()
     cfg.settings_path.write_text(json.dumps(current, indent=2), encoding="utf-8")
+    if cfg.speech_daemon_url.rstrip("/") in ("http://127.0.0.1:8765", "http://localhost:8765"):
+        cfg.speech_daemon_url = "https://roshi.speech.local"
+
     return cfg

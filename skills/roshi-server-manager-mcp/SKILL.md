@@ -10,7 +10,7 @@ Cross-platform (Windows, macOS, Linux) control plane for managing registered ser
 ## 1. Preflight & Live Dashboard
 
 - Call `server_manager_doctor()` to inspect OS/firewall adapters, active daemon health, registered server count, open port exposure summary, and open security alerts.
-- Call `manage_daemon(action="dashboard_url"|"start"|"status"|"install_autostart")` to launch the always-on daemon, open the live dashboard (`http://127.0.0.1:8790/`), or configure OS login autostart (Windows Task Scheduler, macOS LaunchAgent, Linux systemd user service).
+- Call `manage_daemon(action="dashboard_url"|"start"|"status"|"install_autostart")` to launch the always-on daemon, open the live dashboard (`https://roshi.servers.local/`), or configure OS login autostart (Windows Task Scheduler, macOS LaunchAgent, Linux systemd user service).
 
 ## 2. Server Registration, Avatars, Ports & Lifecycle
 

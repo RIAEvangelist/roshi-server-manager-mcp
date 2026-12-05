@@ -952,7 +952,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="form-grid">
           <div class="field">
             <label for="f-health">Health Check URL (optional)</label>
-            <input type="url" id="f-health" placeholder="http://127.0.0.1:8100/health" />
+            <input type="url" id="f-health" placeholder="https://roshi.myservice.local/api/v1/health" />
           </div>
           <div class="field">
             <label for="f-tags">Tags (comma separated)</label>
@@ -1475,10 +1475,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const mdnsTxt = hostnames.mdns_active ? 'mDNS (.local): ACTIVE' : 'mDNS: inactive';
       const p80Txt = hostnames.port_80_active ? 'Port-80 Router: ACTIVE' : 'Port-80 Router: off';
       $('hostnames-summary').textContent = `${mdnsTxt} · ${p80Txt} · Hosts file: ${hostnames.synced ? 'synced' : `${(hostnames.missing_hostnames || []).length} pending`}`;
-      const proto = tls.port_443_active ? 'https' : 'http';
       $('hostnames-tbody').innerHTML = routes.map((r) => {
-        const cleanUrl = (tls.port_443_active || hostnames.port_80_active) ? `${proto}://${r.hostname}/` : (r.url || '');
-        const cleanAlias = (tls.port_443_active || hostnames.port_80_active) ? `${proto}://${r.localhost_alias}/` : (r.zero_config_url || '');
+        const cleanUrl = r.url || (r.hostname ? `https://${r.hostname}/` : '');
+        const cleanAlias = r.zero_config_url || (r.localhost_alias ? `https://${r.localhost_alias}/` : '');
         return `
         <tr>
           <td class="mono">${cleanUrl ? `<a href="${esc(cleanUrl)}" target="_blank" rel="noopener" style="color:var(--gold);font-weight:700;">${esc(cleanUrl)}</a>` : `<strong style="color:var(--gold)">${esc(r.hostname)}</strong>`}</td>

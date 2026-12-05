@@ -56,7 +56,7 @@ def manage_daemon(action: str = "status", dry_run: bool = False) -> str:
     act = (action or "status").strip().lower()
     if act == "status":
         up, info = is_daemon_running(cfg)
-        return _fmt({"running": up, "dashboard_url": cfg.daemon_base_url, **info})
+        return _fmt({"running": up, "dashboard_url": cfg.dashboard_url, **info})
     if act == "start":
         return _fmt(start_daemon_background(cfg))
     if act == "stop":
@@ -68,7 +68,7 @@ def manage_daemon(action: str = "status", dry_run: bool = False) -> str:
         up, _ = is_daemon_running(cfg)
         if not up:
             start_daemon_background(cfg)
-        return _fmt({"dashboard_url": cfg.daemon_base_url, "events_sse_url": f"{cfg.daemon_base_url}/api/v1/events"})
+        return _fmt({"dashboard_url": cfg.dashboard_url, "events_sse_url": f"{cfg.daemon_base_url}/api/v1/events"})
     if act == "install_autostart":
         return _fmt(install_os_autostart(cfg, dry_run=dry_run))
     if act == "remove_autostart":

@@ -255,6 +255,13 @@ def test_daemon_http_api_end_to_end(tmp_path: Path) -> None:
             assert r_html.status_code == 200
             assert "Roshi's Server Manager" in r_html.text
 
+            r_head_root = client.head(f"{base}/")
+            assert r_head_root.status_code == 200
+            assert int(r_head_root.headers.get("content-length", "0")) > 0
+
+            r_head_health = client.head(f"{base}/api/v1/health")
+            assert r_head_health.status_code == 200
+
             r_doc = client.get(f"{base}/api/v1/doctor")
             assert r_doc.status_code == 200
             assert r_doc.json()["status"] == "ok"
@@ -398,6 +405,16 @@ def test_alert_coalescing_escalation_and_local_hostnames(tmp_path: Path) -> None
     assert "roshi.speech.local" in hosts
     assert "roshi.models.local" in hosts
     assert "roshi.board.local" in hosts
+    assert "roshi.env.local" in hosts
+    assert "roshi.onelegal.local" in hosts
+    route_by_host = {r["hostname"]: r for r in hstatus["routes"]}
+    assert route_by_host["roshi.servers.local"]["url"] == "https://roshi.servers.local/"
+    assert route_by_host["roshi.env.local"]["url"] == "https://roshi.env.local/"
+    assert route_by_host["roshi.env.local"]["port"] == 8795
+    assert route_by_host["roshi.onelegal.local"]["url"] == "https://roshi.onelegal.local/"
+    assert route_by_host["roshi.onelegal.local"]["port"] == 8794
+    assert cfg.dashboard_url == "https://roshi.servers.local/"
+    assert cfg.daemon_base_url == "https://roshi.servers.local"
 
     # 3. Verify mDNS A-record packet encoding & question parsing
     from server_manager_mcp.hostnames import _encode_dns_name, _parse_dns_questions, build_mdns_a_response
@@ -421,6 +438,8 @@ def test_shared_roshi_tls_ca_and_leaf_sans(tmp_path: Path) -> None:
     assert "roshi.servers.local" in info["dns_sans"]
     assert "roshi.models.local" in info["dns_sans"]
     assert "roshi.board.local" in info["dns_sans"]
+    assert "roshi.env.local" in info["dns_sans"]
+    assert "roshi.onelegal.local" in info["dns_sans"]
     assert "roshi.custom.local" in info["dns_sans"]
     assert "roshi.custom.localhost" in info["dns_sans"]
 

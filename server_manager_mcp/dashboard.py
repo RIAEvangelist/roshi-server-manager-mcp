@@ -1461,12 +1461,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       $('set-speech-status').style.color = speech.daemon_online ? 'var(--ok)' : (speech.inbox_available ? 'var(--warn)' : 'var(--muted)');
 
       const routes = hostnames.routes || [];
-      $('hostnames-summary').textContent = hostnames.synced
-        ? `Hosts file synced (${hostnames.hosts_path}) — all ${routes.length} roshi.*.local domain(s) active.`
-        : `Hosts file (${hostnames.hosts_path || ''}): ${(hostnames.missing_hostnames || []).length} hostname(s) pending sync (zero-config *.localhost URLs always work immediately).`;
+      const mdnsTxt = hostnames.mdns_active ? 'mDNS (.local): ACTIVE' : 'mDNS: inactive';
+      const p80Txt = hostnames.port_80_active ? 'Port-80 Router: ACTIVE (no port needed!)' : 'Port-80 Router: off (use :8790)';
+      $('hostnames-summary').textContent = `${mdnsTxt} · ${p80Txt} · Hosts file: ${hostnames.synced ? 'synced' : `${(hostnames.missing_hostnames || []).length} pending (optional while mDNS is active)`}`;
       $('hostnames-tbody').innerHTML = routes.map((r) => `
         <tr>
-          <td class="mono"><strong style="color:var(--gold)">${esc(r.hostname)}</strong></td>
+          <td class="mono">${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener" style="color:var(--gold);font-weight:700;">${esc(r.hostname)}</a>` : `<strong style="color:var(--gold)">${esc(r.hostname)}</strong>`}</td>
           <td class="mono">${r.zero_config_url ? `<a href="${esc(r.zero_config_url)}" target="_blank" rel="noopener" style="color:var(--accent);">${esc(r.localhost_alias)}</a>` : esc(r.localhost_alias)}</td>
           <td class="mono">${r.port ? `:${esc(r.port)}` : '-'}</td>
         </tr>

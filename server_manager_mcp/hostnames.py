@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import platform
 import re
+import socket
+import struct
 import sys
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .db import ServerManagerDB
 from .platform_net import is_admin_or_root
@@ -73,8 +76,9 @@ def localhost_alias_for(hostname: str) -> str:
     return f"{h}.localhost"
 
 
-def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790) -> list[dict[str, Any]]:
-    """Return all registered local hostname routes (including Server Manager itself)."""
+def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790, port_80_active: bool = False) -> list[dict[str, Any]]:
+    """Return all registered local hostname routes (including Server Manager & canonical Roshi services)."""
+    port_suffix = "" if port_80_active else f":{int(daemon_port)}"
     routes: list[dict[str, Any]] = [
         {
             "server_id": "roshi-server-manager",
@@ -83,8 +87,8 @@ def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790) -> lis
             "localhost_alias": "roshi.servers.localhost",
             "target_host": "127.0.0.1",
             "port": int(daemon_port),
-            "url": f"http://roshi.servers.local:{int(daemon_port)}/",
-            "zero_config_url": f"http://roshi.servers.localhost:{int(daemon_port)}/",
+            "url": f"http://roshi.servers.local{port_suffix}/",
+            "zero_config_url": f"http://roshi.servers.localhost{port_suffix}/",
             "builtin": True,
         }
     ]
@@ -105,13 +109,195 @@ def collect_hostname_routes(db: ServerManagerDB, daemon_port: int = 8790) -> lis
                 if (srv.get("bind_host") in ("", "0.0.0.0", "::", "*", "localhost", "127.0.0.1"))
                 else srv["bind_host"],
                 "port": int(port) if port else None,
-                "url": f"http://{hn}:{int(daemon_port)}/" if port else "",
+                "url": f"http://{hn}{port_suffix}/" if port else "",
                 "direct_url": f"http://{hn}:{int(port)}/" if port else "",
-                "zero_config_url": f"http://{localhost_alias_for(hn)}:{int(port)}/" if port else "",
+                "zero_config_url": f"http://{localhost_alias_for(hn)}{port_suffix}/" if port else "",
                 "builtin": False,
             }
         )
+
+    # Also provide built-in fallback routes for well-known sibling Roshi local daemons
+    # so http://roshi.models.local/, http://roshi.board.local/, http://roshi.speech.local/ work automatically!
+    builtin_siblings = (
+        ("roshi-model-manager-mcp", "Roshi's Model Manager", "roshi.models.local", 8780),
+        ("roshi-agent-board-mcp", "Roshi's Agent Board", "roshi.board.local", 8785),
+        ("roshi-speech-mcp", "Roshi's Speech MCP", "roshi.speech.local", 8765),
+    )
+    for sid, sname, shost, sport in builtin_siblings:
+        if shost in seen:
+            continue
+        seen.add(shost)
+        routes.append(
+            {
+                "server_id": sid,
+                "name": sname,
+                "hostname": shost,
+                "localhost_alias": localhost_alias_for(shost),
+                "target_host": "127.0.0.1",
+                "port": sport,
+                "url": f"http://{shost}{port_suffix}/",
+                "direct_url": f"http://{shost}:{sport}/",
+                "zero_config_url": f"http://{localhost_alias_for(shost)}{port_suffix}/",
+                "builtin": False,
+                "fallback_route": True,
+            }
+        )
     return routes
+
+
+# ── Zero-Admin Pure-Python mDNS Responder (RFC 6762, UDP 5353) ────────────────
+
+
+def _encode_dns_name(name: str) -> bytes:
+    parts = [p.encode("ascii") for p in name.strip(".").split(".") if p]
+    return b"".join(bytes([len(p)]) + p for p in parts) + b"\x00"
+
+
+def _parse_dns_questions(packet: bytes) -> list[tuple[str, int, int]]:
+    """Parse DNS question section into [(qname_lower, qtype, qclass), ...]."""
+    if len(packet) < 12:
+        return []
+    qdcount = struct.unpack("!H", packet[4:6])[0]
+    offset = 12
+    questions: list[tuple[str, int, int]] = []
+    for _ in range(min(qdcount, 16)):
+        labels: list[str] = []
+        jumped = False
+        orig_offset = offset
+        hops = 0
+        while offset < len(packet) and hops < 32:
+            hops += 1
+            length = packet[offset]
+            if length == 0:
+                offset += 1
+                break
+            if (length & 0xC0) == 0xC0:
+                if offset + 1 >= len(packet):
+                    return questions
+                ptr = ((length & 0x3F) << 8) | packet[offset + 1]
+                if not jumped:
+                    orig_offset = offset + 2
+                    jumped = True
+                offset = ptr
+            else:
+                offset += 1
+                if offset + length > len(packet):
+                    return questions
+                labels.append(packet[offset : offset + length].decode("ascii", errors="ignore"))
+                offset += length
+        if jumped:
+            offset = orig_offset
+        if offset + 4 > len(packet):
+            break
+        qtype, qclass = struct.unpack("!HH", packet[offset : offset + 4])
+        offset += 4
+        qname = ".".join(labels).lower()
+        if qname:
+            questions.append((qname, qtype, qclass))
+    return questions
+
+
+def build_mdns_a_response(qname: str, ip_v4: str = "127.0.0.1", ttl: int = 120, tx_id: int = 0) -> bytes:
+    """Build a minimal RFC 6762 mDNS A-record response packet mapping qname -> ip_v4."""
+    # Header: ID, Flags (0x8400 = standard response, authoritative), QDCOUNT=0, ANCOUNT=1, NSCOUNT=0, ARCOUNT=0
+    header = struct.pack("!HHHHHH", tx_id, 0x8400, 0, 1, 0, 0)
+    # Answer: Name, Type=A (1), Class=IN|cache-flush (0x8001), TTL, RDLENGTH=4, IPv4 bytes
+    rdata = socket.inet_aton(ip_v4)
+    answer = _encode_dns_name(qname) + struct.pack("!HHIH", 1, 0x8001, ttl, len(rdata)) + rdata
+    return header + answer
+
+
+class MDNSResponder:
+    """Zero-admin cross-platform mDNS responder answering `roshi.*.local` with 127.0.0.1 on UDP 5353."""
+
+    MDNS_ADDR = "224.0.0.251"
+    MDNS_PORT = 5353
+
+    def __init__(self, get_hostnames_fn: Callable[[], set[str]]) -> None:
+        self._get_hostnames = get_hostnames_fn
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._sock: socket.socket | None = None
+        self.active = False
+        self.error = ""
+
+    def start(self) -> bool:
+        if self._thread and self._thread.is_alive():
+            return self.active
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            sock.bind(("", self.MDNS_PORT))
+            mreq = struct.pack("=4s4s", socket.inet_aton(self.MDNS_ADDR), socket.inet_aton("0.0.0.0"))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+            except OSError:
+                pass
+            sock.settimeout(1.0)
+        except OSError as exc:
+            self.error = str(exc)
+            self.active = False
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return False
+
+        self._sock = sock
+        self.active = True
+        self._thread = threading.Thread(target=self._serve_loop, daemon=True, name="rsm-mdns")
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.active = False
+        if self._sock:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
+
+    def _serve_loop(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                data, addr = self._sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < 12:
+                continue
+            flags = struct.unpack("!H", data[2:4])[0]
+            # Ignore responses (QR bit set)
+            if flags & 0x8000:
+                continue
+            tx_id = struct.unpack("!H", data[0:2])[0]
+            questions = _parse_dns_questions(data)
+            if not questions:
+                continue
+            known = self._get_hostnames()
+            for qname, qtype, qclass in questions:
+                # Match A (1) or ANY (255) queries for our registered .local hostnames
+                if qtype in (1, 255) and qname in known:
+                    resp = build_mdns_a_response(qname, "127.0.0.1", ttl=120, tx_id=0)
+                    try:
+                        # Unicast-response bit (0x8000 in qclass) or non-5353 source port -> reply unicast too
+                        if (qclass & 0x8000) or addr[1] != self.MDNS_PORT:
+                            resp_u = build_mdns_a_response(qname, "127.0.0.1", ttl=120, tx_id=tx_id)
+                            self._sock.sendto(resp_u, addr)
+                        self._sock.sendto(resp, (self.MDNS_ADDR, self.MDNS_PORT))
+                    except OSError:
+                        pass
 
 
 def render_hosts_block(routes: list[dict[str, Any]]) -> str:
@@ -124,8 +310,14 @@ def render_hosts_block(routes: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def get_hosts_sync_status(db: ServerManagerDB, daemon_port: int = 8790) -> dict[str, Any]:
-    routes = collect_hostname_routes(db, daemon_port=daemon_port)
+def get_hosts_sync_status(
+    db: ServerManagerDB,
+    daemon_port: int = 8790,
+    *,
+    mdns_active: bool = False,
+    port_80_active: bool = False,
+) -> dict[str, Any]:
+    routes = collect_hostname_routes(db, daemon_port=daemon_port, port_80_active=port_80_active)
     hosts_path = get_hosts_file_path()
     desired = {r["hostname"] for r in routes if r.get("hostname")}
     present: set[str] = set()
@@ -142,6 +334,8 @@ def get_hosts_sync_status(db: ServerManagerDB, daemon_port: int = 8790) -> dict[
         "os": platform.system(),
         "hosts_path": str(hosts_path),
         "admin_or_root": is_admin_or_root(),
+        "mdns_active": mdns_active,
+        "port_80_active": port_80_active,
         "synced": len(missing) == 0,
         "synced_count": len(present),
         "missing_hostnames": missing,

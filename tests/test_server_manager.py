@@ -396,5 +396,18 @@ def test_alert_coalescing_escalation_and_local_hostnames(tmp_path: Path) -> None
     hosts = [r["hostname"] for r in hstatus["routes"]]
     assert "roshi.servers.local" in hosts
     assert "roshi.speech.local" in hosts
+    assert "roshi.models.local" in hosts
+    assert "roshi.board.local" in hosts
+
+    # 3. Verify mDNS A-record packet encoding & question parsing
+    from server_manager_mcp.hostnames import _encode_dns_name, _parse_dns_questions, build_mdns_a_response
+    import struct
+
+    q_pkt = struct.pack("!HHHHHH", 0x1234, 0, 1, 0, 0, 0) + _encode_dns_name("roshi.servers.local") + struct.pack("!HH", 1, 1)
+    parsed = _parse_dns_questions(q_pkt)
+    assert parsed == [("roshi.servers.local", 1, 1)]
+    resp = build_mdns_a_response("roshi.servers.local", "127.0.0.1")
+    assert b"\x7f\x00\x00\x01" in resp
+
 
 

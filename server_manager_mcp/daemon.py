@@ -24,7 +24,7 @@ from .avatars import get_preset_asset, list_avatar_presets, save_uploaded_avatar
 from .config import ServerManagerConfig, load_config, save_settings
 from .dashboard import DASHBOARD_HTML
 from .db import ServerManagerDB
-from .hostnames import collect_hostname_routes, get_hosts_sync_status, sync_hosts_file
+from .hostnames import MDNSResponder, collect_hostname_routes, get_hosts_sync_status, sync_hosts_file
 from .keisaku import (
     find_app_mode_browser,
     get_roshi_speech_status,
@@ -67,6 +67,12 @@ class DaemonCore:
         self._last_traffic: dict[str, Any] = {}
         self._state_version = 0
         self._state_cond = threading.Condition()
+        self.mdns = MDNSResponder(self._get_local_mdns_hostnames)
+        self.port_80_active = False
+
+    def _get_local_mdns_hostnames(self) -> set[str]:
+        routes = collect_hostname_routes(self.db, daemon_port=self.cfg.daemon_port, port_80_active=self.port_80_active)
+        return {r["hostname"].lower() for r in routes if r.get("hostname", "").endswith(".local")}
 
     def run_cycle(self, force_refresh_network: bool = False, emit_popups: bool = True) -> dict[str, Any]:
         self.supervisor.tick_managed_servers()
@@ -114,9 +120,11 @@ class DaemonCore:
 
         self._monitor_thread = threading.Thread(target=_loop, daemon=True, name="rsm-monitor")
         self._monitor_thread.start()
+        self.mdns.start()
 
     def stop_monitor(self) -> None:
         self._stop_event.set()
+        self.mdns.stop()
         self.notify_state_changed()
 
     def get_full_state(self) -> dict[str, Any]:
@@ -137,7 +145,12 @@ class DaemonCore:
             "desktop_session": get_desktop_session_info(),
             "speech_status": get_roshi_speech_status(self.cfg),
             "app_browser": {"available": bool(app_exe), "name": app_name or "none"},
-            "hostnames": get_hosts_sync_status(self.db, daemon_port=self.cfg.daemon_port),
+            "hostnames": get_hosts_sync_status(
+                self.db,
+                daemon_port=self.cfg.daemon_port,
+                mdns_active=self.mdns.active,
+                port_80_active=self.port_80_active,
+            ),
             "servers": self.supervisor.list_servers(live_listeners=listeners),
             "scan": scan,
             "traffic": traffic,
@@ -421,7 +434,14 @@ def build_http_server(
                 return
 
             if path == "/api/v1/hostnames":
-                self._send_json(get_hosts_sync_status(core.db, daemon_port=core.cfg.daemon_port))
+                self._send_json(
+                    get_hosts_sync_status(
+                        core.db,
+                        daemon_port=core.cfg.daemon_port,
+                        mdns_active=core.mdns.active,
+                        port_80_active=core.port_80_active,
+                    )
+                )
                 return
 
             if path == "/api/v1/events":
@@ -740,6 +760,24 @@ def serve_forever(host: str | None = None, port: int | None = None, require_auth
         cfg.daemon_port = int(port)
     core = DaemonCore(cfg)
     server = build_http_server(core, host=cfg.daemon_host, port=cfg.daemon_port, require_auth=require_auth)
+
+    # Opportunistic port-80 loopback reverse-proxy listener so `http://roshi.servers.local/`
+    # (and `http://roshi.<service>.local/`) work with NO port number whenever port 80 is bindable!
+    port80_server: ThreadingHTTPServer | None = None
+    if cfg.daemon_port != 80 and not require_auth:
+        try:
+            port80_server = build_http_server(core, host="127.0.0.1", port=80, require_auth=False)
+            core.port_80_active = True
+            threading.Thread(
+                target=port80_server.serve_forever,
+                kwargs={"poll_interval": 0.5},
+                daemon=True,
+                name="rsm-port80-router",
+            ).start()
+        except OSError:
+            core.port_80_active = False
+            port80_server = None
+
     cfg.daemon_pid_path.write_text(str(os.getpid()), encoding="utf-8")
     core.start_monitor()
     try:
@@ -749,6 +787,12 @@ def serve_forever(host: str | None = None, port: int | None = None, require_auth
     finally:
         core.stop_monitor()
         server.server_close()
+        if port80_server is not None:
+            try:
+                port80_server.shutdown()
+                port80_server.server_close()
+            except Exception:
+                pass
         try:
             cfg.daemon_pid_path.unlink(missing_ok=True)
         except Exception:

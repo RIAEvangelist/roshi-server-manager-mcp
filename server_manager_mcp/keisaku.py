@@ -898,6 +898,16 @@ def trigger_blatant_alert(
             name="rsm-speech-notify",
         ).start()
 
+    # Best-effort broadcast to Roshi's Agent Board (http://127.0.0.1:8785 / roshi.board.local)
+    # so peer threads, projects, Hermes/Codex/Antigravity agents, and remote sync boards stay informed.
+    if not is_test:
+        threading.Thread(
+            target=_notify_roshi_agent_board,
+            args=(alert,),
+            daemon=True,
+            name="rsm-board-notify",
+        ).start()
+
     return {
         "popup_launched": launched,
         "popup_mode": mode,
@@ -905,6 +915,36 @@ def trigger_blatant_alert(
         "toast_method": toast_method,
         "speech_enabled": cfg.speech_alerts_enabled,
     }
+
+
+def _notify_roshi_agent_board(alert: dict[str, Any]) -> None:
+    """Publish a non-blocking security alert to Roshi's Agent Board when running locally."""
+    board_url = os.environ.get("ROSHI_AGENT_BOARD_URL", "http://127.0.0.1:8785").rstrip("/")
+    try:
+        with httpx.Client(timeout=1.5, trust_env=False) as client:
+            h = client.get(f"{board_url}/api/health")
+            if h.status_code != 200:
+                return
+            sev = (alert.get("severity") or "medium").lower()
+            prio = "urgent" if sev == "critical" else ("high" if sev == "high" else "normal")
+            client.post(
+                f"{board_url}/api/messages",
+                json={
+                    "scope": "channel",
+                    "channel_name": "announcements",
+                    "topic": "security.keisaku_alert",
+                    "priority": prio,
+                    "subject": f"[Keisaku {sev.upper()}] {alert.get('title', 'Security alert')}",
+                    "body": (
+                        f"{alert.get('summary', '')}\n"
+                        f"Process: {alert.get('process_name', 'unknown')} (PID {alert.get('pid', '?')}) | "
+                        f"Endpoint: {alert.get('local_addr', '-')}:{alert.get('local_port', '-')} -> "
+                        f"{alert.get('remote_addr', '-')}:{alert.get('remote_port', '-')}"
+                    ),
+                },
+            )
+    except Exception:
+        pass
 
 
 def send_os_toast_notification(alert: dict[str, Any]) -> str:

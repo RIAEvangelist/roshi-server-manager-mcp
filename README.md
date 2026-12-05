@@ -1,6 +1,10 @@
-# Roshi's Server Manager MCP
+![Roshi's Server Manager MCP](assets/roshi-server-manager-mcp-header.png)
 
-**Cross-platform (Windows, macOS, Linux) local server & port manager, exposure scanner, live network traffic monitor, behavioral threat detector, and Roshi's Keisaku warning & remediation guardian.**
+# Roshi's Server Manager MCP (`roshi.servers.local`)
+
+**Cross-platform (Windows, macOS, Linux) local server & port manager, `roshi.<service>.local` hostname router, exposure scanner, live network traffic monitor, behavioral threat detector, and Roshi's Keisaku warning & remediation guardian.**
+
+Built with **first-class support for Hermes, OpenClaw, goose, Cline, Continue, VS Code / GitHub Copilot, Ollama / local open-source AI stacks, Antigravity, Codex, and Claude Code** — exposing standard `stdio` MCP (`bootstrap_mcp.py`), a standalone CLI (`roshi-servers`), and a localhost REST + SSE API (`http://127.0.0.1:8790` / `roshi.servers.local`) with zero vendor lock-in. Integrates natively with **Roshi's Agent Board** (`roshi.board.local` / `http://127.0.0.1:8785`), **Roshi's Speech MCP** (`roshi.speech.local`), and **Roshi's Model Manager** (`roshi.models.local`).
 
 ## What It Does
 

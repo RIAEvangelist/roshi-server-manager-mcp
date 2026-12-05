@@ -42,6 +42,9 @@
     "brandColor": "#D4A853",
     "composerIcon": "./assets/logo.png",
     "logo": "./assets/logo.png",
+    "screenshots": [
+      "./assets/roshi-server-manager-mcp-header.png"
+    ],
     "supportURL": "https://github.com/RIAEvangelist/roshi-server-manager-mcp/issues"
   }
 }

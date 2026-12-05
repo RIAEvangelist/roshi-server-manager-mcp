@@ -25,6 +25,7 @@ from .config import ServerManagerConfig, load_config, save_settings
 from .dashboard import DASHBOARD_HTML
 from .db import ServerManagerDB
 from .hostnames import MDNSResponder, collect_hostname_routes, get_hosts_sync_status, sync_hosts_file
+from .installer import run_ecosystem_install
 from .tls import build_ssl_context, ensure_roshi_tls_certs, get_ca_trust_status, install_ca_trust
 from .keisaku import (
     find_app_mode_browser,
@@ -621,9 +622,41 @@ def build_http_server(
                     return
 
                 if path == "/api/v1/hostnames/sync":
+                    dry = bool(body.get("dry_run", False))
+                    if not dry and bool(body.get("allow_elevation", True)) and not is_admin_or_root():
+                        res = run_ecosystem_install(
+                            core.cfg,
+                            trust_ca=False,
+                            sync_hosts=True,
+                            allow_elevation=True,
+                            dry_run=False,
+                        )
+                        hs = res.get("hostnames") or get_hosts_sync_status(
+                            core.db,
+                            daemon_port=core.cfg.daemon_port,
+                            mdns_active=core.mdns.active,
+                            port_80_active=core.port_80_active,
+                        )
+                        out = {"status": "synced" if hs.get("synced") else "elevation_required", **hs, "elevation": res.get("elevation")}
+                        core.notify_state_changed()
+                        self._send_json(out)
+                        return
                     res = sync_hosts_file(
                         core.db,
                         daemon_port=core.cfg.daemon_port,
+                        dry_run=dry,
+                    )
+                    core.notify_state_changed()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/install/setup":
+                    res = run_ecosystem_install(
+                        core.cfg,
+                        trust_ca=bool(body.get("trust_ca", True)),
+                        sync_hosts=bool(body.get("sync_hosts", True)),
+                        allow_elevation=bool(body.get("allow_elevation", True)),
+                        install_autostart=bool(body.get("install_autostart", False)),
                         dry_run=bool(body.get("dry_run", False)),
                     )
                     core.notify_state_changed()

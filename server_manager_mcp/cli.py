@@ -1,4 +1,4 @@
-"""CLI entrypoint (`roshi-servers`) for managing Roshi's Server Manager daemon, servers, ports, traffic, and alerts."""
+"""CLI entrypoint (`roshi-servers`) for managing Roshi's Server Manager daemon, HTTPS CA, hostnames, servers, ports, traffic, and alerts."""
 
 from __future__ import annotations
 
@@ -9,12 +9,35 @@ import webbrowser
 from .client import ServerManagerClient
 from .config import load_config
 from .daemon import is_daemon_running, start_daemon_background, stop_daemon_background
+from .db import ServerManagerDB
+from .hostnames import collect_hostname_routes, get_hosts_sync_status, sync_hosts_file
+from .installer import run_ecosystem_install, run_elevated_worker
 from .platform_net import install_os_autostart, remove_os_autostart
+from .tls import ensure_roshi_tls_certs, get_ca_trust_status, install_ca_trust
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="roshi-servers", description="Roshi's Server Manager CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_setup = sub.add_parser("setup", help="Generate & trust the Shared Roshi Local HTTPS CA and sync roshi.*.local hostnames")
+    p_setup.add_argument("--no-trust", action="store_true", help="Skip OS Root CA trust step")
+    p_setup.add_argument("--no-hosts", action="store_true", help="Skip OS hosts file sync step")
+    p_setup.add_argument("--no-elevate", action="store_true", help="Do not request OS elevation (UAC/sudo)")
+    p_setup.add_argument("--autostart", action="store_true", help="Also enable OS login autostart")
+    p_setup.add_argument("--start-daemon", action="store_true", help="Ensure the always-on daemon is running afterwards")
+    p_setup.add_argument("--first-run", action="store_true", help="Skip if already initialized once")
+    p_setup.add_argument("--elevated-worker", action="store_true", help="Internal elevated worker entrypoint")
+    p_setup.add_argument("--dry-run", action="store_true", help="Preview setup actions without modifying OS state")
+
+    p_https = sub.add_parser("https", help="Inspect, trust, or regenerate the Shared Roshi Local HTTPS CA & leaf cert")
+    p_https.add_argument("action", choices=["status", "trust", "regenerate"])
+    p_https.add_argument("--dry-run", action="store_true")
+
+    p_hosts = sub.add_parser("hostnames", help="Inspect or sync canonical roshi.*.local entries to the OS hosts file")
+    p_hosts.add_argument("action", choices=["status", "sync"])
+    p_hosts.add_argument("--elevate", action="store_true", help="Request OS elevation (UAC/sudo) if needed")
+    p_hosts.add_argument("--dry-run", action="store_true")
 
     sub.add_parser("doctor", help="Inspect host, firewall, ports, traffic, and alerts")
     sub.add_parser("dashboard", help="Ensure daemon is running and open the live web dashboard")
@@ -38,6 +61,51 @@ def main() -> int:
 
     args = parser.parse_args()
     cfg = load_config()
+
+    if args.cmd == "setup":
+        if args.elevated_worker:
+            print(json.dumps(run_elevated_worker(cfg, trust_ca=not args.no_trust, sync_hosts=not args.no_hosts), indent=2, default=str))
+            return 0
+        res = run_ecosystem_install(
+            cfg,
+            trust_ca=not args.no_trust,
+            sync_hosts=not args.no_hosts,
+            allow_elevation=not args.no_elevate,
+            install_autostart=args.autostart,
+            first_run_only=args.first_run,
+            dry_run=args.dry_run,
+        )
+        if args.start_daemon and not args.dry_run:
+            res["daemon"] = start_daemon_background(cfg)
+        print(json.dumps(res, indent=2, default=str))
+        return 0
+
+    if args.cmd == "https":
+        cfg.ensure_dirs()
+        db = ServerManagerDB(cfg.db_path)
+        routes = collect_hostname_routes(db, daemon_port=cfg.daemon_port, port_80_active=True)
+        hostnames = [r["hostname"] for r in routes if r.get("hostname")]
+        if args.action == "status":
+            print(json.dumps(get_ca_trust_status(cfg), indent=2, default=str))
+        elif args.action == "trust":
+            print(json.dumps(install_ca_trust(cfg, hostnames, dry_run=args.dry_run), indent=2, default=str))
+        elif args.action == "regenerate":
+            print(json.dumps(ensure_roshi_tls_certs(cfg, hostnames, force_regenerate_leaf=True), indent=2, default=str))
+        return 0
+
+    if args.cmd == "hostnames":
+        cfg.ensure_dirs()
+        db = ServerManagerDB(cfg.db_path)
+        if args.action == "status":
+            print(json.dumps(get_hosts_sync_status(db, daemon_port=cfg.daemon_port), indent=2, default=str))
+        elif args.action == "sync":
+            if args.elevate and not args.dry_run:
+                res = run_ecosystem_install(cfg, trust_ca=False, sync_hosts=True, allow_elevation=True)
+            else:
+                res = sync_hosts_file(db, daemon_port=cfg.daemon_port, dry_run=args.dry_run)
+            print(json.dumps(res, indent=2, default=str))
+        return 0
+
     client = ServerManagerClient(cfg, auto_start=True)
 
     if args.cmd == "doctor":
@@ -45,8 +113,16 @@ def main() -> int:
         return 0
     if args.cmd == "dashboard":
         start_daemon_background(cfg)
-        print(cfg.daemon_base_url)
-        webbrowser.open(cfg.daemon_base_url)
+        trust = get_ca_trust_status(cfg)
+        hosts = get_hosts_sync_status(ServerManagerDB(cfg.db_path), daemon_port=cfg.daemon_port)
+        if trust.get("trusted") and hosts.get("synced"):
+            url = "https://roshi.servers.local/"
+        elif trust.get("trusted"):
+            url = "https://roshi.servers.localhost/"
+        else:
+            url = cfg.daemon_base_url
+        print(url)
+        webbrowser.open(url)
         return 0
     if args.cmd == "daemon":
         if args.action == "start":

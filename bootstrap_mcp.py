@@ -1,7 +1,9 @@
 """Zero-config stdlib bootstrapper for Roshi's Server Manager MCP server.
 
 Ensures a dedicated lightweight virtual environment with core packages exists,
-logging any one-time setup output to stderr so stdout remains clean MCP JSON-RPC.
+triggers the one-time Shared Roshi Local HTTPS CA + `roshi.*.local` hostname
+setup in the background (so MCP stdio handshake never blocks or times out),
+and logs any setup output strictly to stderr so stdout remains clean MCP JSON-RPC.
 """
 
 from __future__ import annotations
@@ -51,7 +53,7 @@ def _find_or_create_venv() -> Path:
         or (Path.home() / ".cache" / "roshi-server-manager-mcp" / "venv")
     )
     py = _venv_python(cache_root)
-    marker = cache_root / ".deps_ready_v1"
+    marker = cache_root / ".deps_ready_v2"
 
     if not py.exists() or not marker.exists():
         sys.stderr.write(
@@ -83,11 +85,64 @@ def _find_or_create_venv() -> Path:
     return py
 
 
+def _maybe_run_first_time_https_install(py: Path, env: dict[str, str]) -> None:
+    """Trigger the one-time Shared Roshi Local HTTPS CA + `roshi.*.local` setup on first MCP install."""
+    if os.environ.get("ROSHI_SKIP_INTERACTIVE_INSTALL", "").strip().lower() in ("1", "true", "yes"):
+        return
+    if os.environ.get("CI", "").strip().lower() in ("1", "true", "yes"):
+        return
+
+    state_dir = Path(
+        os.environ.get("ROSHI_SERVER_MANAGER_STATE_DIR")
+        or (Path.home() / ".roshi-server-manager-mcp")
+    )
+    marker = state_dir / ".install_setup_v1.json"
+    ca_crt = state_dir / "certs" / "roshi-local-ca.crt"
+    if marker.exists() and ca_crt.exists():
+        return
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    log_path = state_dir / "install_setup.log"
+    sys.stderr.write(
+        "[roshi-server-manager-mcp] Running first-time Shared Local HTTPS CA & roshi.*.local setup...\n"
+    )
+    sys.stderr.flush()
+
+    launch_py = str(py)
+    if sys.platform == "win32":
+        pyw = py.with_name("pythonw.exe")
+        if pyw.exists():
+            launch_py = str(pyw)
+
+    try:
+        log_fh = open(log_path, "a", encoding="utf-8")
+        kwargs: dict[str, object] = {
+            "env": env,
+            "stdout": log_fh,
+            "stderr": subprocess.STDOUT,
+            "stdin": subprocess.DEVNULL,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen([launch_py, "-m", "server_manager_mcp.installer", "--first-run"], **kwargs)  # type: ignore[arg-type]
+        log_fh.close()
+    except Exception as exc:
+        sys.stderr.write(f"[roshi-server-manager-mcp] First-time HTTPS setup skipped: {exc}\n")
+        sys.stderr.flush()
+
+
 def main() -> int:
     py = _find_or_create_venv()
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(PLUGIN_DIR) + (os.pathsep + existing_pp if existing_pp else "")
+    _maybe_run_first_time_https_install(py, env)
     return subprocess.call([str(py), str(PLUGIN_DIR / "run_mcp.py")], env=env)
 
 

@@ -431,5 +431,51 @@ def test_shared_roshi_tls_ca_and_leaf_sans(tmp_path: Path) -> None:
     assert dry["status"] == "dry_run"
 
 
+def test_unified_ecosystem_install_flow(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from server_manager_mcp.installer import get_install_marker_path, run_ecosystem_install, run_elevated_worker
+
+    cfg = _make_cfg(tmp_path)
+    fake_hosts = tmp_path / "hosts"
+    fake_hosts.write_text("# existing hosts\n127.0.0.1 localhost\n", encoding="utf-8")
+
+    # 1. Dry run generates CA + leaf cert and previews trust + hosts sync without touching OS
+    dry = run_ecosystem_install(cfg, dry_run=True)
+    assert dry["status"] == "dry_run"
+    assert dry["certs"]["ready"] is True
+    assert Path(dry["certs"]["ca_cert_path"]).exists()
+    assert not get_install_marker_path(cfg).exists()
+
+    # 2. Non-interactive (pytest / CI / isolated desktop) generates certs safely without hanging on GUI prompts
+    deferred = run_ecosystem_install(cfg, dry_run=False)
+    assert deferred["interactive_desktop"] is False
+    assert deferred["certs"]["ready"] is True
+    assert not get_install_marker_path(cfg).exists()
+
+    # 3. Elevated worker writes managed roshi.*.local block cleanly into hosts file
+    monkeypatch.setattr("server_manager_mcp.hostnames.get_hosts_file_path", lambda: fake_hosts)
+    monkeypatch.setattr("server_manager_mcp.hostnames.is_admin_or_root", lambda: True)
+    monkeypatch.setattr("server_manager_mcp.installer.is_admin_or_root", lambda: True)
+    monkeypatch.setattr("server_manager_mcp.installer.install_ca_trust", lambda *a, **kw: {"status": "trusted"})
+    monkeypatch.setattr("server_manager_mcp.installer.get_ca_trust_status", lambda *a, **kw: {"trusted": True})
+
+    wres = run_elevated_worker(cfg, trust_ca=True, sync_hosts=True)
+    assert wres["status"] == "ok"
+    assert wres["hosts_sync"]["status"] == "synced"
+    hosts_text = fake_hosts.read_text(encoding="utf-8")
+    assert "127.0.0.1 roshi.servers.local" in hosts_text
+    assert "127.0.0.1 roshi.models.local" in hosts_text
+    assert "127.0.0.1 roshi.board.local" in hosts_text
+    assert "127.0.0.1 roshi.speech.local" in hosts_text
+
+    # 4. Subsequent first_run_only call sees both configured, writes marker, and short-circuits on repeat
+    done = run_ecosystem_install(cfg, first_run_only=True)
+    assert done["status"] == "configured"
+    assert get_install_marker_path(cfg).exists()
+
+    again = run_ecosystem_install(cfg, first_run_only=True)
+    assert again["status"] == "already_initialized"
+
+
+
 
 

@@ -52,7 +52,17 @@ chmod +x setup.sh && ./setup.sh
 .venv/bin/roshi-servers dashboard
 ```
 
-The live web dashboard runs at **`http://127.0.0.1:8790/`** by default.
+### Automatic Shared Local HTTPS (`roshi.*.local` & `*.localhost`)
+Installing `roshi-server-manager-mcp` (via `setup.ps1`, `setup.sh`, or zero-touch MCP `bootstrap_mcp.py` on first launch) automatically runs the one-time **Shared Roshi Local HTTPS + Hostname Setup**:
+- Generates a single reusable **Roshi Local Ecosystem Root CA** (`~/.roshi-server-manager-mcp/certs/roshi-local-ca.crt`) and multi-SAN leaf cert covering every `roshi.<service>.local` and `roshi.<service>.localhost` domain.
+- Trusts the Root CA in your OS trust store (Windows Root Store, macOS Keychain, or Linux system/NSS store) and syncs all canonical `roshi.<service>.local` entries to your OS `hosts` file in one step (with graceful zero-admin `https://roshi.<service>.localhost/` fallback if you decline elevation).
+- Terminates HTTPS on `127.0.0.1:443` and routes every Roshi MCP by `Host` header:
+  - `https://roshi.servers.local/` (`https://roshi.servers.localhost/`)
+  - `https://roshi.models.local/` (`https://roshi.models.localhost/`)
+  - `https://roshi.board.local/` (`https://roshi.board.localhost/`)
+  - `https://roshi.speech.local/` (`https://roshi.speech.localhost/`)
+- Re-run anytime via `roshi-servers setup`, `manage_local_https(action="setup", dry_run=False)`, or **Settings & Forensics → 1-Click HTTPS + `.local` Setup**.
+- Direct fallback dashboard URL: **`http://127.0.0.1:8790/`**.
 
 ### Enable Always-On Login Autostart
 - Via Dashboard: **Settings & Forensics → Enable OS Login Autostart**

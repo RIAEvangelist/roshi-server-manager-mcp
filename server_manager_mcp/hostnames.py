@@ -302,10 +302,20 @@ class MDNSResponder:
 
 def render_hosts_block(routes: list[dict[str, Any]]) -> str:
     lines = [MANAGED_START]
+    ordered: list[str] = []
+    seen: set[str] = set()
     for r in routes:
-        hn = r.get("hostname")
-        if hn:
-            lines.append(f"127.0.0.1 {hn}")
+        hn = (r.get("hostname") or "").strip().lower()
+        if hn and hn not in seen:
+            seen.add(hn)
+            ordered.append(hn)
+    # Always include every canonical Roshi ecosystem `.local` hostname so one hosts sync covers the entire suite
+    for hn in CANONICAL_ROSHI_HOSTNAMES.values():
+        if hn not in seen:
+            seen.add(hn)
+            ordered.append(hn)
+    for hn in ordered:
+        lines.append(f"127.0.0.1 {hn}")
     lines.append(MANAGED_END)
     return "\n".join(lines) + "\n"
 
@@ -319,7 +329,7 @@ def get_hosts_sync_status(
 ) -> dict[str, Any]:
     routes = collect_hostname_routes(db, daemon_port=daemon_port, port_80_active=port_80_active)
     hosts_path = get_hosts_file_path()
-    desired = {r["hostname"] for r in routes if r.get("hostname")}
+    desired = {r["hostname"] for r in routes if r.get("hostname")} | set(CANONICAL_ROSHI_HOSTNAMES.values())
     present: set[str] = set()
     try:
         content = hosts_path.read_text(encoding="utf-8", errors="ignore")

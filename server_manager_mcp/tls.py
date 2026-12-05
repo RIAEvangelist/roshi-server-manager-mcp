@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import ServerManagerConfig
+from .platform_net import is_admin_or_root
 
 CA_COMMON_NAME = "Roshi Local Ecosystem Root CA"
 
@@ -262,32 +263,43 @@ def get_ca_trust_status(cfg: ServerManagerConfig, *, port_443_active: bool = Fal
 
     if ca_crt.exists():
         if sys_name == "windows":
-            rc, out, _ = _run_quiet(["certutil", "-user", "-verifystore", "Root", CA_COMMON_NAME], timeout=5.0)
-            trusted = rc == 0 and CA_COMMON_NAME.lower() in out.lower()
-            detail = (
-                "Trusted in Windows Current-User Root Store (Chrome, Edge, Antigravity, PowerShell)."
-                if trusted
-                else "CA generated, not yet trusted in Windows Root Store — click 'Trust Roshi Local CA' (no admin needed!)."
-            )
+            rc_user, out_user, _ = _run_quiet(["certutil", "-user", "-verifystore", "Root", CA_COMMON_NAME], timeout=5.0)
+            trusted_user = rc_user == 0 and CA_COMMON_NAME.lower() in out_user.lower()
+            rc_mach, out_mach, _ = _run_quiet(["certutil", "-verifystore", "Root", CA_COMMON_NAME], timeout=5.0)
+            trusted_mach = rc_mach == 0 and CA_COMMON_NAME.lower() in out_mach.lower()
+            trusted = trusted_user or trusted_mach
+            if trusted_mach:
+                detail = "Trusted in Windows LocalMachine Root Store (all browsers, Antigravity, PowerShell, local apps)."
+            elif trusted_user:
+                detail = "Trusted in Windows Current-User Root Store (Chrome, Edge, Antigravity, PowerShell)."
+            else:
+                detail = "CA generated, not yet trusted in Windows Root Store — click 'Trust Roshi Local CA' (or run 'roshi-servers setup')."
         elif sys_name == "darwin":
             rc, out, _ = _run_quiet(["security", "find-certificate", "-c", CA_COMMON_NAME], timeout=5.0)
             trusted = rc == 0 and CA_COMMON_NAME.lower() in out.lower()
             detail = (
                 "Trusted in macOS Keychain."
                 if trusted
-                else "CA generated, not yet added to macOS Keychain."
+                else "CA generated, not yet added to macOS Keychain — run 'roshi-servers setup' or click 'Trust Roshi Local CA'."
             )
         else:
             sys_paths = (
                 Path("/usr/local/share/ca-certificates/roshi-local-ca.crt"),
                 Path("/etc/pki/ca-trust/source/anchors/roshi-local-ca.crt"),
             )
-            trusted = any(p.exists() for p in sys_paths)
-            detail = (
-                "Installed in Linux system CA trust store."
-                if trusted
-                else "CA generated, not yet installed in Linux trust store (also supports Chrome/NSS certutil)."
-            )
+            sys_trusted = any(p.exists() for p in sys_paths)
+            nss_trusted = False
+            nss_db = Path.home() / ".pki" / "nssdb"
+            if shutil.which("certutil") and nss_db.exists():
+                rc_nss, out_nss, _ = _run_quiet(["certutil", "-d", f"sql:{nss_db}", "-L", "-n", CA_COMMON_NAME], timeout=4.0)
+                nss_trusted = rc_nss == 0 and CA_COMMON_NAME.lower() in out_nss.lower()
+            trusted = sys_trusted or nss_trusted
+            if sys_trusted:
+                detail = "Installed in Linux system CA trust store."
+            elif nss_trusted:
+                detail = "Trusted in Linux user NSS browser store (~/.pki/nssdb)."
+            else:
+                detail = "CA generated, not yet installed in Linux trust store — run 'roshi-servers setup'."
 
     return {
         "os": platform.system(),
@@ -307,19 +319,40 @@ def install_ca_trust(cfg: ServerManagerConfig, hostnames: list[str] | set[str], 
     cert_info = ensure_roshi_tls_certs(cfg, hostnames)
     ca_crt = cert_info["ca_cert_path"]
     sys_name = platform.system().lower()
+    elevated = is_admin_or_root()
+
+    if not dry_run:
+        cur_status = get_ca_trust_status(cfg)
+        if cur_status.get("trusted"):
+            return {
+                "status": "already_trusted",
+                "platform": sys_name,
+                "ca_cert_path": ca_crt,
+                "trust": cur_status,
+            }
 
     if sys_name == "windows":
-        cmd = ["certutil", "-user", "-addstore", "Root", ca_crt]
+        # When running elevated (e.g. inside installer UAC), LocalMachine Root installs silently with zero extra prompt!
+        # Otherwise CurrentUser Root needs no admin (Windows shows a standard 1-click user confirmation).
+        cmd = ["certutil", "-addstore", "Root", ca_crt] if elevated else ["certutil", "-user", "-addstore", "Root", ca_crt]
         if dry_run:
-            return {"status": "dry_run", "platform": "windows", "command": " ".join(cmd), "ca_cert_path": ca_crt}
-        # Note: Windows may show a standard user-consent dialog when adding to CurrentUser Root
-        kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 30.0}
+            return {
+                "status": "dry_run",
+                "platform": "windows",
+                "store": "LocalMachine" if elevated else "CurrentUser",
+                "command": " ".join(cmd),
+                "ca_cert_path": ca_crt,
+            }
+        kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 45.0}
+        if elevated:
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             proc = subprocess.run(cmd, **kwargs)
             ok = proc.returncode == 0
             return {
                 "status": "trusted" if ok else "failed",
                 "platform": "windows",
+                "store": "LocalMachine" if elevated else "CurrentUser",
                 "command": " ".join(cmd),
                 "stdout": (proc.stdout or "").strip(),
                 "stderr": (proc.stderr or "").strip(),
@@ -329,11 +362,14 @@ def install_ca_trust(cfg: ServerManagerConfig, hostnames: list[str] | set[str], 
             return {"status": "error", "platform": "windows", "error": str(exc), "command": " ".join(cmd)}
 
     if sys_name == "darwin":
-        keychain = str(Path.home() / "Library" / "Keychains" / "login.keychain-db")
-        cmd = ["security", "add-trusted-cert", "-r", "trustRoot", "-k", keychain, ca_crt]
+        if elevated:
+            cmd = ["security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", "/Library/Keychains/System.keychain", ca_crt]
+        else:
+            keychain = str(Path.home() / "Library" / "Keychains" / "login.keychain-db")
+            cmd = ["security", "add-trusted-cert", "-r", "trustRoot", "-k", keychain, ca_crt]
         if dry_run:
             return {"status": "dry_run", "platform": "macos", "command": " ".join(cmd), "ca_cert_path": ca_crt}
-        rc, out, err = _run_quiet(cmd, timeout=20.0)
+        rc, out, err = _run_quiet(cmd, timeout=30.0)
         return {
             "status": "trusted" if rc == 0 else "elevation_or_prompt_required",
             "platform": "macos",
@@ -343,20 +379,39 @@ def install_ca_trust(cfg: ServerManagerConfig, hostnames: list[str] | set[str], 
             "trust": get_ca_trust_status(cfg),
         }
 
-    # Linux: try user NSS DB (Chrome/Edge/Brave/Firefox) without root + return sudo command for system store
+    # Linux: if root, install into system CA store (Debian/Ubuntu or RHEL/Fedora) AND user NSS DB; else user NSS DB
     nss_db = Path.home() / ".pki" / "nssdb"
     nss_cmd = ["certutil", "-d", f"sql:{nss_db}", "-A", "-t", "C,,", "-n", CA_COMMON_NAME, "-i", ca_crt]
     sudo_hint = f"sudo cp {ca_crt} /usr/local/share/ca-certificates/roshi-local-ca.crt && sudo update-ca-certificates"
     if dry_run:
         return {"status": "dry_run", "platform": "linux", "nss_command": " ".join(nss_cmd), "system_command": sudo_hint}
 
+    sys_ok = False
+    if elevated:
+        try:
+            deb_dir = Path("/usr/local/share/ca-certificates")
+            rhel_dir = Path("/etc/pki/ca-trust/source/anchors")
+            if deb_dir.exists() and shutil.which("update-ca-certificates"):
+                shutil.copy2(ca_crt, deb_dir / "roshi-local-ca.crt")
+                rc_u, _, _ = _run_quiet(["update-ca-certificates"], timeout=15.0)
+                sys_ok = rc_u == 0
+            elif rhel_dir.exists() and shutil.which("update-ca-trust"):
+                shutil.copy2(ca_crt, rhel_dir / "roshi-local-ca.crt")
+                rc_u, _, _ = _run_quiet(["update-ca-trust", "extract"], timeout=15.0)
+                sys_ok = rc_u == 0
+        except OSError:
+            sys_ok = False
+
     nss_ok = False
     if shutil.which("certutil") and nss_db.exists():
         rc, _, _ = _run_quiet(nss_cmd, timeout=8.0)
         nss_ok = rc == 0
+
+    status = "trusted" if sys_ok else ("trusted_nss" if nss_ok else "elevation_required")
     return {
-        "status": "trusted_nss" if nss_ok else "elevation_required",
+        "status": status,
         "platform": "linux",
+        "system_trusted": sys_ok,
         "nss_trusted": nss_ok,
         "system_command": sudo_hint,
         "trust": get_ca_trust_status(cfg),

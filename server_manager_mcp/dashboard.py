@@ -843,7 +843,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div class="card-header">
               <h2>Local Hostnames &amp; Shared Roshi HTTPS (roshi.*.local)</h2>
               <div class="toolbar">
-                <button type="button" class="gold sm" id="btn-trust-ca">Trust Roshi Local CA</button>
+                <button type="button" class="gold sm" id="btn-install-setup">1-Click HTTPS + .local Setup</button>
+                <button type="button" class="sm" id="btn-trust-ca">Trust CA Only</button>
                 <a class="btn sm" href="/api/v1/tls/ca.crt" download="roshi-local-ca.crt" style="text-decoration:none;">Download CA .crt</a>
                 <button type="button" class="sm" id="btn-sync-hosts">Sync Hosts File</button>
               </div>
@@ -1788,6 +1789,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } catch (e) { alert(e.message); }
     });
 
+    $('btn-install-setup').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/v1/install/setup', { method: 'POST', body: JSON.stringify({ trust_ca: true, sync_hosts: true, allow_elevation: true, dry_run: false }) });
+        const trusted = res.trust?.trusted ? 'Trusted ✅' : 'Pending';
+        const synced = res.hostnames?.synced ? 'Synced ✅' : 'Pending';
+        alert(`Roshi Local HTTPS + .local Setup: ${res.status}\\nCA Trust: ${trusted}\\nHosts (.local): ${synced}\\n\\nTry: https://roshi.servers.local/ or https://roshi.servers.localhost/`);
+        await refreshNow();
+      } catch (e) { alert(e.message); }
+    });
+
     $('btn-trust-ca').addEventListener('click', async () => {
       try {
         const res = await api('/api/v1/tls/trust', { method: 'POST', body: JSON.stringify({ dry_run: false }) });
@@ -1798,7 +1809,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     $('btn-sync-hosts').addEventListener('click', async () => {
       try {
-        const res = await api('/api/v1/hostnames/sync', { method: 'POST', body: JSON.stringify({ dry_run: false }) });
+        const res = await api('/api/v1/hostnames/sync', { method: 'POST', body: JSON.stringify({ dry_run: false, allow_elevation: true }) });
         if (res.status === 'synced') {
           alert(`Synced all roshi.*.local hostnames to ${res.hosts_path}!`);
         } else {

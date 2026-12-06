@@ -22,6 +22,7 @@ import psutil
 from .config import ServerManagerConfig
 from .db import ServerManagerDB
 from .platform_net import apply_firewall_block, build_firewall_block_commands
+from .threat_detector import collect_process_context
 from .tls import build_client_ssl_context
 
 
@@ -552,7 +553,7 @@ def spawn_standalone_browser_keisaku(cfg: ServerManagerConfig, alert: dict[str, 
         exe,
         f"--app={url}",
         f"--user-data-dir={profile_dir}",
-        "--window-size=680,620",
+        "--window-size=720,760",
         "--new-window",
         "--no-first-run",
         "--no-default-browser-check",
@@ -676,9 +677,9 @@ def _win32_promote_keisaku_browser_window(alert_id: str) -> None:
                 hwnd = found[0]
                 sw = user32.GetSystemMetrics(0)
                 sh = user32.GetSystemMetrics(1)
-                w, h = 680, 620
+                w, h = 720, 760
                 x = max(20, (sw - w) // 2)
-                y = max(20, (sh - h) // 3)
+                y = max(20, (sh - h) // 4)
                 # SW_RESTORE=9, HWND_TOPMOST=-1, SWP_SHOWWINDOW=0x0040
                 user32.ShowWindow(hwnd, 9)
                 user32.SetWindowPos(hwnd, -1, x, y, w, h, 0x0040)
@@ -690,13 +691,79 @@ def _win32_promote_keisaku_browser_window(alert_id: str) -> None:
 
 
 def render_keisaku_standalone_html(alert: dict[str, Any], daemon_url: str) -> str:
-    """Render the standalone Arcane-OS-style Zen-Cyber Keisaku warning app page."""
+    """Render the standalone Arcane-OS-style Zen-Cyber Keisaku warning app page with rich process provenance."""
     import html as _html
 
     sev = (alert.get("severity") or "high").upper()
     sev_color = {"CRITICAL": "#ef4444", "HIGH": "#f97316", "MEDIUM": "#f59e0b", "LOW": "#38bdf8"}.get(sev, "#ef4444")
     esc = lambda s: _html.escape(str(s if s is not None else ""), quote=True)
     aid = esc(alert.get("alert_id", ""))
+
+    ev = alert.get("evidence") or {}
+    pctx = dict(ev.get("process_context") or {})
+    # Live-enrich older alerts if PID is still alive and provenance wasn't captured yet
+    if not pctx.get("cmdline") and not pctx.get("parent_chain") and alert.get("pid"):
+        try:
+            live_ctx = collect_process_context(alert.get("pid"), fallback_cmdline=str(ev.get("cmdline") or ""))
+            for k, v in live_ctx.items():
+                if v and not pctx.get(k):
+                    pctx[k] = v
+        except Exception:
+            pass
+
+    parent_chain = pctx.get("parent_chain") or []
+    if parent_chain:
+        launched_by_html = " → ".join(
+            f"<span class='anc'>{esc(node.get('name') or '?')} <span class='muted'>(PID {esc(node.get('pid') or '?')})</span></span>"
+            for node in parent_chain
+        )
+    elif ev.get("parent_process"):
+        launched_by_html = f"<span class='anc'>{esc(ev.get('parent_process'))}</span>"
+    else:
+        launched_by_html = "<span class='muted'>(parent exited or system-owned)</span>"
+
+    cmdline_txt = str(pctx.get("cmdline") or ev.get("cmdline") or "").strip()
+    cwd_txt = str(pctx.get("cwd") or "").strip()
+    user_txt = str(pctx.get("username") or "").strip()
+    age_txt = str(pctx.get("started_age") or "").strip()
+    children_list = pctx.get("children") or []
+
+    # Merge related paths from cmdline args + notable open files (deduped)
+    related_items: list[str] = []
+    seen_rel: set[str] = set()
+    for path_item in list(pctx.get("related_paths") or []) + list(pctx.get("open_files") or []):
+        clean = str(path_item or "").strip()
+        if clean and clean.lower() not in seen_rel:
+            seen_rel.add(clean.lower())
+            related_items.append(clean)
+
+    meta_bits = []
+    if user_txt:
+        meta_bits.append(f"<strong>User:</strong> {esc(user_txt)}")
+    if age_txt:
+        meta_bits.append(f"<strong>Started:</strong> {esc(age_txt)}")
+    meta_suffix = (" &nbsp;·&nbsp; " + " &nbsp;·&nbsp; ".join(meta_bits)) if meta_bits else ""
+
+    rhost = str(ev.get("remote_hostname") or "").strip()
+    remote_disp = f"{rhost} ({alert.get('remote_addr')})" if (rhost and alert.get("remote_addr")) else (alert.get("remote_addr") or "-")
+
+    extra_rows: list[str] = [
+        f"<div><strong>Launched By:</strong> {launched_by_html}</div>",
+    ]
+    if cmdline_txt:
+        extra_rows.append(f"<div><strong>Command Line:</strong> <div class='cmd-block'>{esc(cmdline_txt)}</div></div>")
+    if cwd_txt:
+        extra_rows.append(f"<div><strong>Working Dir:</strong> {esc(cwd_txt)}</div>")
+    if children_list:
+        extra_rows.append(f"<div><strong>Child Procs:</strong> {esc(', '.join(str(x) for x in children_list))}</div>")
+    if related_items:
+        rel_lis = "".join(f"<li>{esc(p)}</li>" for p in related_items[:8])
+        extra_rows.append(
+            f"<details class='rel-files' open><summary><strong>Related Files &amp; Targets ({len(related_items)}):</strong></summary>"
+            f"<ul>{rel_lis}</ul></details>"
+        )
+    extra_rows_html = "\n      ".join(extra_rows)
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -720,12 +787,12 @@ def render_keisaku_standalone_html(alert: dict[str, Any], daemon_url: str) -> st
     }}
     @keyframes pulseBorder {{ from {{ border-color: var(--sev); }} to {{ border-color: var(--gold); }} }}
     .head {{
-      display: flex; align-items: center; gap: 14px; padding: 16px 20px;
+      display: flex; align-items: center; gap: 14px; padding: 14px 20px;
       background: linear-gradient(90deg, rgba(185,28,28,0.34), rgba(14,25,43,0.96));
       border-bottom: 1px solid var(--border);
     }}
-    .head img {{ width: 58px; height: 58px; border-radius: 13px; border: 2px solid var(--gold); flex: none; }}
-    .badges {{ display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }}
+    .head img {{ width: 54px; height: 54px; border-radius: 13px; border: 2px solid var(--gold); flex: none; }}
+    .badges {{ display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 5px; }}
     .pill {{
       font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 999px;
       font-family: ui-monospace, Consolas, monospace;
@@ -733,22 +800,31 @@ def render_keisaku_standalone_html(alert: dict[str, Any], daemon_url: str) -> st
     .pill.gold {{ background: rgba(212,168,83,0.2); color: #f6d992; border: 1px solid var(--gold); }}
     .pill.sev {{ background: var(--sev); color: #fff; }}
     h1 {{ margin: 0; font-size: 16px; line-height: 1.3; }}
-    main {{ padding: 16px 20px; display: grid; gap: 12px; flex: 1; }}
+    main {{ padding: 14px 20px; display: grid; gap: 10px; flex: 1; overflow-y: auto; }}
     .box {{
       background: var(--card); border: 1px solid var(--border); border-radius: 10px;
-      padding: 12px 14px; font-size: 13.5px; line-height: 1.45;
+      padding: 11px 14px; font-size: 13px; line-height: 1.45;
     }}
     .facts {{
       background: #0a1322; border: 1px solid var(--border); border-radius: 10px;
-      padding: 11px 14px; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
-      display: grid; gap: 5px;
+      padding: 11px 14px; font-family: ui-monospace, Consolas, monospace; font-size: 11.8px;
+      display: grid; gap: 6px; word-break: break-word;
     }}
     .facts strong {{ color: var(--muted); }}
-    .quote {{ color: var(--gold); font-style: italic; font-size: 13px; }}
-    .fw-opt {{ font-size: 13px; color: #cbd5e1; display: flex; align-items: center; gap: 8px; }}
-    .actions {{ display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 10px; margin-top: 4px; }}
+    .facts .muted {{ color: var(--muted); }}
+    .facts .anc {{ color: var(--accent); font-weight: 600; }}
+    .cmd-block {{
+      margin-top: 3px; padding: 6px 9px; border-radius: 7px;
+      background: rgba(15, 29, 51, 0.9); border: 1px solid rgba(56,189,248,0.28);
+      color: #f6d992; font-size: 11.5px; line-height: 1.4; white-space: pre-wrap; word-break: break-all;
+    }}
+    .rel-files summary {{ cursor: pointer; color: var(--muted); }}
+    .rel-files ul {{ margin: 4px 0 0 18px; padding: 0; display: grid; gap: 2px; color: #cbd5e1; }}
+    .quote {{ color: var(--gold); font-style: italic; font-size: 12.5px; }}
+    .fw-opt {{ font-size: 12.5px; color: #cbd5e1; display: flex; align-items: center; gap: 8px; }}
+    .actions {{ display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 10px; margin-top: 2px; }}
     button {{
-      border: 1px solid var(--border); border-radius: 10px; padding: 12px 10px;
+      border: 1px solid var(--border); border-radius: 10px; padding: 11px 10px;
       font-size: 13px; font-weight: 700; cursor: pointer; color: #fff; font-family: inherit;
       transition: filter 0.15s ease, transform 0.1s ease;
     }}
@@ -757,7 +833,7 @@ def render_keisaku_standalone_html(alert: dict[str, Any], daemon_url: str) -> st
     .strike {{ background: linear-gradient(135deg, #dc2626, #991b1b); border-color: #f87171; }}
     .pass {{ background: #334155; border-color: #64748b; }}
     .trust {{ background: linear-gradient(135deg, #059669, #047857); border-color: #34d399; }}
-    #status {{ font-size: 13px; font-weight: 600; min-height: 20px; color: var(--accent); }}
+    #status {{ font-size: 13px; font-weight: 600; min-height: 18px; color: var(--accent); }}
     footer {{
       padding: 10px 20px; border-top: 1px solid var(--border);
       display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted);
@@ -780,9 +856,10 @@ def render_keisaku_standalone_html(alert: dict[str, Any], daemon_url: str) -> st
   <main>
     <div class="box">{esc(alert.get("summary") or "")}</div>
     <div class="facts">
-      <div><strong>Offender:</strong> {esc(alert.get("process_name") or "unknown")} (PID {esc(alert.get("pid") or "n/a")})</div>
+      <div><strong>Offender:</strong> {esc(alert.get("process_name") or "unknown")} (PID {esc(alert.get("pid") or "n/a")}){meta_suffix}</div>
+      {extra_rows_html}
       <div><strong>Executable:</strong> {esc(alert.get("exe_path") or "(not accessible / simulated)")}</div>
-      <div><strong>Endpoint:</strong> {esc(alert.get("local_addr") or "-")}:{esc(alert.get("local_port") or "-")} → {esc(alert.get("remote_addr") or "-")}:{esc(alert.get("remote_port") or "-")} ({esc(alert.get("exposure") or "unknown")})</div>
+      <div><strong>Endpoint:</strong> {esc(alert.get("local_addr") or "-")}:{esc(alert.get("local_port") or "-")} → {esc(remote_disp)}:{esc(alert.get("remote_port") or "-")} ({esc(alert.get("exposure") or "unknown")})</div>
     </div>
     <div class="quote">&ldquo;When a monk nods off on the cushion, the keisaku wakes them up. What is your judgment?&rdquo;</div>
     <label class="fw-opt">

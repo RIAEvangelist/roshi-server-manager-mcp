@@ -1652,10 +1652,24 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
               <span class="mono muted">${fmtTime(a.last_seen_at)}</span>
             </div>
             <div style="font-size:13.5px;color:#dbe7f7;">${esc(a.summary)}</div>
-            <div class="mono muted" style="font-size:12px;">
-              Process: <strong>${esc(a.process_name || 'unknown')}</strong> (PID ${esc(a.pid || '?')}) ·
-              Exe: ${esc(a.exe_path || 'n/a')} ·
-              Endpoint: ${esc(a.local_addr || '-')}:${esc(a.local_port || '-')} → ${esc(a.remote_addr || '-')}:${esc(a.remote_port || '-')}
+            <div class="mono muted" style="font-size:12px;display:grid;gap:3px;">
+              <div>
+                Process: <strong>${esc(a.process_name || 'unknown')}</strong> (PID ${esc(a.pid || '?')}) ·
+                Exe: ${esc(a.exe_path || 'n/a')} ·
+                Endpoint: ${esc(a.local_addr || '-')}:${esc(a.local_port || '-')} → ${esc(a.remote_addr || '-')}:${esc(a.remote_port || '-')}
+              </div>
+              ${(() => {
+                const ev = a.evidence || {};
+                const pc = ev.process_context || {};
+                const chain = (pc.parent_chain || []).map((p) => `${p.name} (${p.pid})`).join(' → ');
+                const cmd = pc.cmdline || ev.cmdline || '';
+                const rel = [...new Set([...(pc.related_paths || []), ...(pc.open_files || [])])].slice(0, 4);
+                let extra = '';
+                if (chain) extra += `<div>Launched By: <span style="color:var(--accent);">${esc(chain)}</span>${pc.cwd ? ` · CWD: ${esc(pc.cwd)}` : ''}${pc.started_age ? ` · Started ${esc(pc.started_age)}` : ''}</div>`;
+                if (cmd) extra += `<div style="color:#f6d992;word-break:break-all;">Cmd: ${esc(cmd)}</div>`;
+                if (rel.length) extra += `<div>Related Files: ${esc(rel.join(' · '))}</div>`;
+                return extra;
+              })()}
             </div>
             ${a.status === 'open' ? `
               <div class="toolbar" style="margin-top:4px;">
@@ -1957,8 +1971,17 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
         <span class="pill muted">${esc(a.alert_id)}</span>
       `;
       $('dlg-kei-summary').textContent = a.summary || '';
+      const ev = a.evidence || {};
+      const pc = ev.process_context || {};
+      const chain = (pc.parent_chain || []).map((p) => `${p.name} (PID ${p.pid})`).join(' → ');
+      const cmd = pc.cmdline || ev.cmdline || '';
+      const rel = [...new Set([...(pc.related_paths || []), ...(pc.open_files || [])])].slice(0, 6);
       $('dlg-kei-facts').innerHTML = `
-        <div><strong>Process:</strong> ${esc(a.process_name || 'unknown')} (PID ${esc(a.pid || 'n/a')})</div>
+        <div><strong>Process:</strong> ${esc(a.process_name || 'unknown')} (PID ${esc(a.pid || 'n/a')})${pc.username ? ` · <strong>User:</strong> ${esc(pc.username)}` : ''}${pc.started_age ? ` · <strong>Started:</strong> ${esc(pc.started_age)}` : ''}</div>
+        ${chain ? `<div><strong>Launched By:</strong> <span style="color:var(--accent);">${esc(chain)}</span></div>` : ''}
+        ${cmd ? `<div><strong>Command Line:</strong> <span style="color:#f6d992;word-break:break-all;">${esc(cmd)}</span></div>` : ''}
+        ${pc.cwd ? `<div><strong>Working Dir:</strong> ${esc(pc.cwd)}</div>` : ''}
+        ${rel.length ? `<div><strong>Related Files:</strong> ${esc(rel.join(' · '))}</div>` : ''}
         <div><strong>Executable:</strong> ${esc(a.exe_path || 'n/a')}</div>
         <div><strong>Endpoint:</strong> ${esc(a.local_addr || '-')}:${esc(a.local_port || '-')} → ${esc(a.remote_addr || '-')}:${esc(a.remote_port || '-')} (${esc(a.exposure || 'unknown')})</div>
       `;

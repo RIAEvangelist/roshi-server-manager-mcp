@@ -273,6 +273,193 @@ def _proc_stem(name: str) -> str:
     return re.sub(r"\.exe$", "", (name or "").strip().lower())
 
 
+_SECRET_ARG_RE = re.compile(
+    r"((?:--?(?:token|password|passwd|secret|api[-_]?key|auth)|(?:token|password|api_key|secret)=)\s*=?)\s*([^\s\"']+)",
+    re.IGNORECASE,
+)
+
+_NOISY_OPEN_FILE_EXTS: set[str] = {
+    ".dll",
+    ".so",
+    ".dylib",
+    ".mui",
+    ".nls",
+    ".ttf",
+    ".otf",
+    ".ttc",
+    ".cat",
+    ".fon",
+    ".pak",
+    ".dat",
+    ".bin",
+}
+
+
+def _redact_cmdline(text: str) -> str:
+    return _SECRET_ARG_RE.sub(r"\1[REDACTED]", text)
+
+
+def _format_age(create_time: float | None) -> str:
+    if not create_time:
+        return ""
+    delta = max(0, int(time.time() - float(create_time)))
+    if delta < 60:
+        return f"{delta}s ago"
+    if delta < 3600:
+        return f"{delta // 60}m {delta % 60}s ago"
+    hrs, rem = divmod(delta, 3600)
+    if hrs < 24:
+        return f"{hrs}h {rem // 60}m ago"
+    days, rem_h = divmod(hrs, 24)
+    return f"{days}d {rem_h}h ago"
+
+
+def _extract_cmdline_paths(argv: list[str], exe_path: str = "") -> list[str]:
+    """Extract likely script/directory/config file paths referenced in process command-line args."""
+    found: list[str] = []
+    seen: set[str] = set()
+    exe_low = (exe_path or "").strip().lower()
+    for arg in argv[1:] if len(argv) > 1 else argv:
+        tok = (arg or "").strip().strip('"').strip("'")
+        if not tok or len(tok) < 3 or tok.startswith(("http://", "https://")):
+            continue
+        # Handle --flag=C:\path or --directory=/path
+        if tok.startswith("-") and "=" in tok:
+            tok = tok.split("=", 1)[1].strip('"').strip("'")
+        elif tok.startswith("-"):
+            continue
+        looks_like_path = (
+            ("\\" in tok)
+            or ("/" in tok)
+            or bool(re.search(r"\.(py|pyw|js|mjs|cjs|ts|tsx|ps1|bat|cmd|sh|rb|php|jar|exe|dll|db|sqlite|json|ya?ml|toml|conf|cfg|env|html|log)$", tok, re.I))
+        )
+        if not looks_like_path:
+            continue
+        low = tok.lower()
+        if low == exe_low or low in seen:
+            continue
+        seen.add(low)
+        found.append(tok)
+        if len(found) >= 6:
+            break
+    return found
+
+
+def collect_process_context(pid: int | None, *, fallback_cmdline: str = "") -> dict[str, Any]:
+    """Capture rich, decision-ready process provenance: parent chain, cmdline, cwd, user, age, and related files."""
+    ctx: dict[str, Any] = {
+        "cmdline": "",
+        "cwd": "",
+        "username": "",
+        "started_age": "",
+        "parent_chain": [],
+        "children": [],
+        "related_paths": [],
+        "open_files": [],
+    }
+    if fallback_cmdline:
+        ctx["cmdline"] = _redact_cmdline(fallback_cmdline)[:500]
+        ctx["related_paths"] = _extract_cmdline_paths(fallback_cmdline.split())
+
+    if not pid or int(pid) <= 0:
+        return ctx
+
+    try:
+        proc = psutil.Process(int(pid))
+        with proc.oneshot():
+            try:
+                exe_path = proc.exe()
+            except Exception:
+                exe_path = ""
+            try:
+                argv = proc.cmdline()
+                if argv:
+                    raw_cmd = " ".join(argv)
+                    ctx["cmdline"] = _redact_cmdline(raw_cmd)[:500]
+                    ctx["related_paths"] = _extract_cmdline_paths(argv, exe_path=exe_path)
+            except Exception:
+                pass
+            try:
+                ctx["cwd"] = proc.cwd() or ""
+            except Exception:
+                pass
+            try:
+                ctx["username"] = proc.username() or ""
+            except Exception:
+                pass
+            try:
+                ct = proc.create_time()
+                ctx["create_time"] = ct
+                ctx["started_age"] = _format_age(ct)
+            except Exception:
+                pass
+            try:
+                kids = proc.children(recursive=False)
+                ctx["children"] = [f"{k.name()} (PID {k.pid})" for k in kids[:6]]
+            except Exception:
+                pass
+            try:
+                notable: list[str] = []
+                seen_f: set[str] = set()
+                for f in proc.open_files()[:60]:
+                    fp = getattr(f, "path", "") or ""
+                    if not fp:
+                        continue
+                    norm = fp.replace("\\", "/").lower()
+                    if any(
+                        norm.startswith(p)
+                        for p in ("c:/windows/system32/", "c:/windows/syswow64/", "c:/windows/fonts/", "/usr/lib/", "/lib/", "/system/library/")
+                    ):
+                        continue
+                    ext = Path(fp).suffix.lower()
+                    if ext in _NOISY_OPEN_FILE_EXTS:
+                        continue
+                    if norm not in seen_f:
+                        seen_f.add(norm)
+                        notable.append(fp)
+                        if len(notable) >= 8:
+                            break
+                ctx["open_files"] = notable
+            except Exception:
+                pass
+
+        # Walk parent ancestry chain up to 4 levels so the user sees exactly who launched it
+        chain: list[dict[str, Any]] = []
+        cur = proc
+        visited: set[int] = {proc.pid}
+        for _ in range(4):
+            try:
+                par = cur.parent()
+                if not par or par.pid in visited or par.pid <= 0:
+                    break
+                visited.add(par.pid)
+                try:
+                    p_exe = par.exe()
+                except Exception:
+                    p_exe = ""
+                try:
+                    p_cmd = _redact_cmdline(" ".join(par.cmdline()))[:180]
+                except Exception:
+                    p_cmd = ""
+                chain.append(
+                    {
+                        "pid": par.pid,
+                        "name": par.name(),
+                        "exe": p_exe,
+                        "cmdline": p_cmd,
+                    }
+                )
+                cur = par
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                break
+        # Order root-most ancestor -> immediate parent
+        ctx["parent_chain"] = list(reversed(chain))
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        pass
+
+    return ctx
+
+
 def is_trusted_os_or_vendor_binary(exe_path: str, process_name: str = "") -> bool:
     """Return True if the binary lives under a protected OS, antivirus, VPN, or major vendor path
     (excluding temp/staging paths and LOLBin shells) OR matches a known trusted service stem."""
@@ -756,6 +943,9 @@ class ThreatDetector:
         evidence: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         sha = compute_file_sha256(exe_path, self._hash_cache) if exe_path else ""
+        ev = dict(evidence or {})
+        if "process_context" not in ev and (pid or ev.get("cmdline")):
+            ev["process_context"] = collect_process_context(pid, fallback_cmdline=str(ev.get("cmdline") or ""))
         # Coalesce per (category, executable/process) so a noisy process raises severity on ONE alert
         # instead of spawning hundreds of duplicate alerts across different CDN IPs or ephemeral ports.
         proc_key = (exe_path.lower() or process_name.lower() or str(pid or "")).strip()
@@ -779,7 +969,7 @@ class ThreatDetector:
             "remote_addr": remote_addr,
             "remote_port": remote_port,
             "exposure": exposure,
-            "evidence": evidence or {},
+            "evidence": ev,
         }
 
     def _analyze_beaconing(self, timestamps: deque[float]) -> dict[str, Any] | None:

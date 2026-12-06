@@ -536,6 +536,65 @@ def test_trusted_os_av_vpn_and_runtime_auto_allow() -> None:
     )
 
 
+def test_process_provenance_and_keisaku_html_context() -> None:
+    import os
+    from server_manager_mcp.keisaku import render_keisaku_standalone_html
+    from server_manager_mcp.threat_detector import collect_process_context
+
+    # 1. Live capture on current pytest process collects cmdline, cwd, parent_chain, and started_age
+    live = collect_process_context(os.getpid())
+    assert live["cmdline"]
+    assert live["cwd"]
+    assert live["started_age"]
+    assert isinstance(live["parent_chain"], list)
+
+    # 2. Fallback cmdline extracts related paths AND redacts tokens/passwords
+    redacted = collect_process_context(
+        None,
+        fallback_cmdline=r"python.exe -m http.server 8788 --directory C:\demo\site --token my_secret_123",
+    )
+    assert "[REDACTED]" in redacted["cmdline"]
+    assert "my_secret_123" not in redacted["cmdline"]
+    assert r"C:\demo\site" in redacted["related_paths"]
+
+    # 3. Standalone Keisaku HTML renders parent ancestry, command line, working dir, and related files
+    html = render_keisaku_standalone_html(
+        {
+            "alert_id": "alt-ctx-test",
+            "severity": "medium",
+            "category": "exposure_mismatch",
+            "title": "Test context alert",
+            "summary": "Port 8788 exposed",
+            "pid": None,
+            "process_name": "python.exe",
+            "exe_path": r"C:\Python313\python.exe",
+            "local_addr": "0.0.0.0",
+            "local_port": 8788,
+            "exposure": "intranet",
+            "evidence": {
+                "process_context": {
+                    "cmdline": r"python.exe -m http.server 8788 --directory C:\demo\site",
+                    "cwd": r"C:\demo",
+                    "username": "codex",
+                    "started_age": "12m 5s ago",
+                    "parent_chain": [{"pid": 100, "name": "Antigravity.exe"}, {"pid": 200, "name": "powershell.exe"}],
+                    "related_paths": [r"C:\demo\site"],
+                    "open_files": [r"C:\demo\app.log"],
+                }
+            },
+        },
+        "https://roshi.servers.local",
+    )
+    assert "Launched By:" in html
+    assert "Antigravity.exe" in html
+    assert "powershell.exe" in html
+    assert "Command Line:" in html
+    assert r"C:\demo\site" in html
+    assert "Related Files" in html
+    assert r"C:\demo\app.log" in html
+
+
+
 
 def test_all_eleven_canonical_roshi_hostnames_ports_and_tls_sans(tmp_path: Path) -> None:
     from server_manager_mcp.hostnames import CANONICAL_ROSHI_HOSTNAMES, collect_hostname_routes

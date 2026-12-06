@@ -483,9 +483,16 @@ class ThreatDetector:
                     )
                 )
 
-            # Surprise newly opened listener after baseline (ignore ephemeral UDP client ports & standard mDNS/SSDP discovery)
+            # Surprise newly opened listener after baseline (ignore ephemeral UDP client ports, standard mDNS/SSDP discovery, and trusted OS/AV/VPN services)
             is_noisy_udp = l.get("protocol") == "UDP" and (lport >= 49152 or lport in (137, 138, 1900, 5353, 5355))
-            if self._baseline_listeners is not None and sig not in self._baseline_listeners and not l.get("registered") and not is_noisy_udp:
+            is_trusted_listener = is_trusted_os_or_vendor_binary(l.get("exe_path", ""), l.get("process_name", ""))
+            if (
+                self._baseline_listeners is not None
+                and sig not in self._baseline_listeners
+                and not l.get("registered")
+                and not is_noisy_udp
+                and not is_trusted_listener
+            ):
                 if l["exposure"] == "exposed_internet" and self.cfg.alert_on_new_internet_listener:
                     candidates.append(
                         self._make_candidate(

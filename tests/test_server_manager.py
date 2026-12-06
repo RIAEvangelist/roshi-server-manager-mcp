@@ -508,6 +508,35 @@ def test_unified_ecosystem_install_flow(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert again["status"] == "already_initialized"
 
 
+def test_trusted_os_av_vpn_and_runtime_auto_allow() -> None:
+    from server_manager_mcp.threat_detector import is_trusted_os_or_vendor_binary
+
+    # Windows Defender, OS services, VPNs, and Node runtime -> auto-trusted against generic beacon/fanout noise
+    assert is_trusted_os_or_vendor_binary(
+        r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26100.4-0\MpDefenderCoreService.exe",
+        "MpDefenderCoreService.exe",
+    )
+    assert is_trusted_os_or_vendor_binary(r"C:\Program Files\NordVPN\nordvpn-service.exe", "nordvpn-service.exe")
+    assert is_trusted_os_or_vendor_binary(r"C:\Program Files\nodejs\node.exe", "node.exe")
+    assert is_trusted_os_or_vendor_binary("/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtect", "XProtect")
+    assert is_trusted_os_or_vendor_binary("/usr/lib/systemd/systemd-resolved", "systemd-resolved")
+
+    # Impersonated names in temp/public folders or raw LOLBin shells MUST NEVER be auto-trusted
+    assert not is_trusted_os_or_vendor_binary(
+        r"C:\Users\Public\MpDefenderCoreService.exe", "MpDefenderCoreService.exe"
+    )
+    assert not is_trusted_os_or_vendor_binary(
+        r"C:\Users\codex\AppData\Local\Temp\node.exe", "node.exe"
+    )
+    assert not is_trusted_os_or_vendor_binary(
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe"
+    )
+    assert not is_trusted_os_or_vendor_binary(
+        r"C:\Users\codex\Downloads\mystery_stealer.exe", "mystery_stealer.exe"
+    )
+
+
+
 def test_all_eleven_canonical_roshi_hostnames_ports_and_tls_sans(tmp_path: Path) -> None:
     from server_manager_mcp.hostnames import CANONICAL_ROSHI_HOSTNAMES, collect_hostname_routes
     from server_manager_mcp.scanner import WELL_KNOWN_SERVICES

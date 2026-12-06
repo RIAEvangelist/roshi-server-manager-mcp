@@ -268,9 +268,123 @@ class DaemonCore:
             self._state_version += 1
             self._state_cond.notify_all()
 
+    def _ensure_core_boot_quartet_registered(self) -> None:
+        """Self-healing startup check: ensure OS boot autostart for Server Manager and auto_start=True
+        for every installed Core Boot Quartet MCP (Environment, Model Manager, Agent Board).
+        """
+        if os.environ.get("ROSHI_DISABLE_AUTOSTART", "").strip().lower() in ("1", "true", "yes"):
+            return
+        if os.environ.get("CI", "").strip().lower() in ("1", "true", "yes") or os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+
+        # 1. Self-heal Server Manager's own OS login autostart entry if missing or unbranded
+        try:
+            from .platform_net import install_os_autostart
+
+            preview = install_os_autostart(self.cfg, dry_run=True)
+            target = Path(preview.get("target", ""))
+            expected = preview.get("content", "")
+            needs_install = (not target.exists()) or (
+                expected and target.read_text(encoding="utf-8", errors="replace").strip() != expected.strip()
+            )
+            if needs_install:
+                install_os_autostart(self.cfg, dry_run=False)
+        except Exception:
+            pass
+
+        # 2. Ensure every installed Core Boot Quartet sibling is registered with branded launcher + auto_start=True
+        try:
+            from .process_identity import compact_launcher_env, ensure_branded_launcher
+
+            plugins_dir = Path.home() / ".gemini" / "config" / "plugins"
+            quartet_specs = (
+                {
+                    "server_id": "roshi-environment-mcp",
+                    "name": "Roshi's Environment MCP",
+                    "blurb": "Unified Roshi MCP Marketplace, system tracker, Boss of the Model Work Day, and multi-host plugin installer.",
+                    "local_hostname": "roshi.env.local",
+                    "port": 8795,
+                    "health_url": "https://roshi.env.local/api/v1/health",
+                    "args": ["run_cli.py", "daemon-run", "--host", "127.0.0.1", "--port", "8795"],
+                    "category": "mcp",
+                    "avatar_preset": "mcp-bridge",
+                },
+                {
+                    "server_id": "roshi-model-manager-mcp",
+                    "name": "Roshi's Model Manager MCP",
+                    "blurb": "Universal local AI model manager, weight deduplicator, and GPU VRAM lease orchestrator.",
+                    "local_hostname": "roshi.models.local",
+                    "port": 8780,
+                    "health_url": "https://roshi.models.local/api/v1/health",
+                    "args": ["-m", "model_manager_mcp.daemon"],
+                    "category": "ai",
+                    "avatar_preset": "ai-shrine",
+                },
+                {
+                    "server_id": "roshi-agent-board-mcp",
+                    "name": "Roshi's Agent Board MCP",
+                    "blurb": "100% local cross-project, cross-AI real-time message board and orchestration bus.",
+                    "local_hostname": "roshi.board.local",
+                    "port": 8785,
+                    "health_url": "https://roshi.board.local/api/health",
+                    "args": ["run_cli.py", "daemon-run"],
+                    "category": "mcp",
+                    "avatar_preset": "mcp-bridge",
+                },
+            )
+            for spec in quartet_specs:
+                sid = spec["server_id"]
+                inst_dir = plugins_dir / sid
+                if not inst_dir.exists():
+                    continue
+                venv_dir = Path.home() / ".cache" / sid / "venv"
+                logo_png = inst_dir / "assets" / "logo.png"
+                version = "0.1.0"
+                pjson = inst_dir / "plugin.json"
+                if pjson.exists():
+                    try:
+                        version = str(json.loads(pjson.read_text(encoding="utf-8")).get("version") or version)
+                    except Exception:
+                        pass
+                exe, _extra = ensure_branded_launcher(
+                    plugin_id=sid,
+                    display_name=spec["name"],
+                    venv_dir=venv_dir,
+                    logo_png_path=logo_png if logo_png.exists() else None,
+                    version=version,
+                )
+                existing = self.db.get_server(sid, include_env_values=True) or {}
+                self.supervisor.register_server(
+                    {
+                        "server_id": sid,
+                        "name": spec["name"],
+                        "blurb": spec["blurb"],
+                        "local_hostname": spec["local_hostname"],
+                        "port": existing.get("port") or spec["port"],
+                        "bind_host": existing.get("bind_host") or "127.0.0.1",
+                        "expected_exposure": existing.get("expected_exposure") or "local_only",
+                        "category": spec["category"],
+                        "avatar_kind": "preset",
+                        "avatar_value": spec["avatar_preset"],
+                        "health_url": spec["health_url"],
+                        "command": str(exe),
+                        "args": list(spec["args"]),
+                        "cwd": str(inst_dir),
+                        "env": compact_launcher_env(inst_dir, venv_dir),
+                        "tags": ["roshi-mcp", "twin", "core-boot"],
+                        "managed": True,
+                        "auto_start": True,
+                        "auto_restart": True,
+                        "allow_port_conflict": True,
+                    }
+                )
+        except Exception:
+            pass
+
     def start_monitor(self) -> None:
         if self._monitor_thread and self._monitor_thread.is_alive():
             return
+        self._ensure_core_boot_quartet_registered()
         self.supervisor.auto_start_configured_servers()
 
         def _loop() -> None:
@@ -566,7 +680,48 @@ def build_http_server(
             fwd_headers["X-Forwarded-For"] = client_ip
             fwd_headers["X-Real-IP"] = client_ip
             fwd_headers["X-Forwarded-Host"] = host_hdr
+            accept_hdr = (self.headers.get("Accept") or "").lower()
+            is_sse_req = (
+                method == "GET"
+                and (
+                    "text/event-stream" in accept_hdr
+                    or self.path.split("?", 1)[0].rstrip("/").endswith(("/events/stream", "/stream", "/events"))
+                )
+            )
             try:
+                if is_sse_req:
+                    sse_timeout = httpx.Timeout(connect=10.0, read=None, write=10.0, pool=10.0)
+                    with httpx.Client(timeout=sse_timeout, trust_env=False, follow_redirects=False) as client:
+                        with client.stream(method, upstream_url, headers=fwd_headers) as resp:
+                            ctype_up = (resp.headers.get("content-type") or "").lower()
+                            if "text/event-stream" in ctype_up:
+                                self.send_response(resp.status_code)
+                                for hk, hv in resp.headers.items():
+                                    if hk.lower() not in ("transfer-encoding", "connection", "content-encoding", "content-length"):
+                                        self.send_header(hk, hv)
+                                self.send_header("Cache-Control", "no-cache")
+                                self.send_header("X-Accel-Buffering", "no")
+                                self.send_header("Connection", "close")
+                                self.close_connection = True
+                                self.end_headers()
+                                try:
+                                    for chunk in resp.iter_raw():
+                                        if chunk:
+                                            self.wfile.write(chunk)
+                                            self.wfile.flush()
+                                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                                    pass
+                                return True
+                            raw = resp.read()
+                            self.send_response(resp.status_code)
+                            for hk, hv in resp.headers.items():
+                                if hk.lower() not in ("transfer-encoding", "connection", "content-encoding", "content-length"):
+                                    self.send_header(hk, hv)
+                            self.send_header("Content-Length", str(len(raw)))
+                            self.end_headers()
+                            self.wfile.write(raw)
+                    return True
+
                 with httpx.Client(timeout=15.0, trust_env=False, follow_redirects=False) as client:
                     resp = client.request(method, upstream_url, content=body, headers=fwd_headers)
                     if method == "HEAD" and resp.status_code in (405, 501):
@@ -1218,10 +1373,29 @@ def start_daemon_background(cfg: ServerManagerConfig, wait_sec: float = 8.0) -> 
     env["PYTHONPATH"] = repo_root + (os.pathsep + existing_pp if existing_pp else "")
 
     py_exe = sys.executable
-    if sys.platform == "win32":
-        pyw = Path(py_exe).with_name("pythonw.exe")
-        if pyw.exists():
-            py_exe = str(pyw)
+    try:
+        from .process_identity import ensure_branded_launcher
+
+        venv_dir = Path(sys.executable).resolve().parent.parent
+        if not (venv_dir / "pyvenv.cfg").exists():
+            cand = Path.home() / ".cache" / "roshi-server-manager-mcp" / "venv"
+            if (cand / "pyvenv.cfg").exists():
+                venv_dir = cand
+        logo_png = Path(repo_root) / "assets" / "logo.png"
+        branded_exe, extra_env = ensure_branded_launcher(
+            plugin_id="roshi-server-manager-mcp",
+            display_name="Roshi's Server Manager MCP",
+            venv_dir=venv_dir,
+            logo_png_path=logo_png if logo_png.exists() else None,
+        )
+        if branded_exe.exists():
+            py_exe = str(branded_exe)
+            env.update(extra_env)
+    except Exception:
+        if sys.platform == "win32":
+            pyw = Path(py_exe).with_name("pythonw.exe")
+            if pyw.exists():
+                py_exe = str(pyw)
 
     cmd = [
         py_exe,
@@ -1296,6 +1470,12 @@ def stop_daemon_background(cfg: ServerManagerConfig) -> dict[str, Any]:
 
 
 def serve_forever(host: str | None = None, port: int | None = None, require_auth: bool = False) -> int:
+    try:
+        from .process_identity import apply_current_process_identity
+
+        apply_current_process_identity("roshi-server-manager-mcp", "Roshi's Server Manager MCP")
+    except Exception:
+        pass
     cfg = load_config()
     if host:
         cfg.daemon_host = host

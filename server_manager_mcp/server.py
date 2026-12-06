@@ -346,6 +346,13 @@ def main() -> None:
     import os
     import threading
 
+    try:
+        from .process_identity import apply_current_process_identity
+
+        apply_current_process_identity("roshi-server-manager-mcp", "Roshi's Server Manager MCP")
+    except Exception:
+        pass
+
     if os.environ.get("ROSHI_SERVER_MCP_NO_AUTOSTART_DAEMON", "").strip().lower() not in ("1", "true", "yes"):
         def _warm_daemon() -> None:
             try:

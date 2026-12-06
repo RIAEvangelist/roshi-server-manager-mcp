@@ -536,7 +536,66 @@ class ServerSupervisor:
             env = dict(os.environ)
             if isinstance(srv.get("env"), dict):
                 for k, v in srv["env"].items():
-                    env[str(k)] = str(v)
+                    ks = str(k)
+                    vs = str(v)
+                    if ks.upper() == "PYTHONPATH" and env.get("PYTHONPATH"):
+                        if vs not in env["PYTHONPATH"]:
+                            env["PYTHONPATH"] = vs + os.pathsep + env["PYTHONPATH"]
+                    elif ks.upper() == "PATH":
+                        if vs and vs.lower() not in env.get("PATH", "").lower():
+                            env["PATH"] = vs + os.pathsep + env.get("PATH", "")
+                    else:
+                        env[ks] = vs
+
+            # Automatically upgrade any Roshi MCP venv python command to its branded launcher
+            # (eliminating duplicate 0.6 MB venvlauncher.exe shims and giving every daemon its own name & icon!)
+            if cmd_parts and (server_id.startswith("roshi-") or "roshi" in (srv.get("name") or "").lower()):
+                try:
+                    cmd0 = Path(cmd_parts[0])
+                    if cmd0.name.lower() in ("python.exe", "pythonw.exe", "python", "python3"):
+                        venv_cand = cmd0.resolve().parent.parent
+                        if (venv_cand / "pyvenv.cfg").exists():
+                            from .process_identity import ensure_branded_launcher
+
+                            logo_cand = None
+                            for base_cand in (
+                                Path(cwd) if cwd else None,
+                                Path.home() / ".gemini" / "config" / "plugins" / server_id,
+                            ):
+                                if base_cand and (base_cand / "assets" / "logo.png").exists():
+                                    logo_cand = base_cand / "assets" / "logo.png"
+                                    break
+                            branded_exe, extra_env = ensure_branded_launcher(
+                                plugin_id=server_id,
+                                display_name=srv.get("name") or server_id,
+                                venv_dir=venv_cand,
+                                logo_png_path=logo_cand,
+                            )
+                            if branded_exe.exists():
+                                cmd_parts[0] = str(branded_exe)
+                                for ek, ev in extra_env.items():
+                                    if ek.upper() == "PATH":
+                                        if ev and ev.lower() not in env.get("PATH", "").lower():
+                                            env["PATH"] = ev
+                                    else:
+                                        env[ek] = ev
+                except Exception:
+                    pass
+
+            # Ensure branded Windows venv EXEs can always locate python3XX.dll via ROSHI_PYTHON_HOME or pyvenv.cfg
+            if sys.platform == "win32":
+                py_home = env.get("ROSHI_PYTHON_HOME", "").strip()
+                if not py_home and cmd_parts:
+                    try:
+                        from .process_identity import _parse_pyvenv_home
+
+                        cand_home = _parse_pyvenv_home(Path(cmd_parts[0]).resolve().parent.parent)
+                        if cand_home:
+                            py_home = str(cand_home)
+                    except Exception:
+                        pass
+                if py_home and py_home.lower() not in env.get("PATH", "").lower():
+                    env["PATH"] = py_home + os.pathsep + env.get("PATH", "")
             if srv.get("port"):
                 env.setdefault("PORT", str(srv["port"]))
 
@@ -735,15 +794,36 @@ class ServerSupervisor:
 
     def auto_start_configured_servers(self) -> None:
         for srv in self.db.list_servers():
-            if srv.get("auto_start") and srv.get("command") and srv.get("status") != "running":
+            if not (srv.get("auto_start") and srv.get("command")):
+                continue
+            pid = srv.get("pid")
+            alive = False
+            if pid:
                 try:
-                    self.start_server(srv["server_id"])
-                except Exception as exc:
-                    self.db.add_event(
-                        "server_autostart_failed",
-                        f"Auto-start failed for '{srv['name']}': {exc}",
-                        severity="warn",
-                    )
+                    p = psutil.Process(int(pid))
+                    alive = p.is_running() and p.status() != psutil.STATUS_ZOMBIE
+                except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+                    alive = False
+            if alive and srv.get("status") == "running":
+                continue
+            # Also check if another instance is already listening on its port (e.g. running_external)
+            if srv.get("port"):
+                import socket
+                try:
+                    with socket.create_connection(("127.0.0.1", int(srv["port"])), timeout=0.15):
+                        continue
+                except OSError:
+                    pass
+            try:
+                if srv.get("status") == "running" and not alive:
+                    self.db.update_server_runtime(srv["server_id"], status="stopped", pid=None)
+                self.start_server(srv["server_id"])
+            except Exception as exc:
+                self.db.add_event(
+                    "server_autostart_failed",
+                    f"Auto-start failed for '{srv['name']}': {exc}",
+                    severity="warn",
+                )
 
     @staticmethod
     def _terminate_tree(pid: int, force: bool = False) -> None:

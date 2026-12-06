@@ -745,19 +745,56 @@ def _extract_target_ports(cmd_str: str) -> list[int]:
 # ── Cross-Platform OS Login Autostart ─────────────────────────────────────────
 
 
+def _resolve_server_manager_branded_exe() -> tuple[str, str, str]:
+    """Return (runner_exe, repo_root, python_home) for Roshi Server Manager OS autostart."""
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    py_exe = sys.executable
+    py_home = ""
+    try:
+        from .process_identity import _parse_pyvenv_home, ensure_branded_launcher
+
+        venv_dir = Path(sys.executable).resolve().parent.parent
+        if not (venv_dir / "pyvenv.cfg").exists():
+            cand = Path.home() / ".cache" / "roshi-server-manager-mcp" / "venv"
+            if (cand / "pyvenv.cfg").exists():
+                venv_dir = cand
+        logo_png = Path(repo_root) / "assets" / "logo.png"
+        branded, _extra = ensure_branded_launcher(
+            plugin_id="roshi-server-manager-mcp",
+            display_name="Roshi's Server Manager MCP",
+            venv_dir=venv_dir,
+            logo_png_path=logo_png if logo_png.exists() else None,
+        )
+        if branded.exists():
+            py_exe = str(branded)
+        home_dir = _parse_pyvenv_home(venv_dir)
+        if home_dir and home_dir.exists():
+            py_home = str(home_dir)
+    except Exception:
+        pass
+    return (py_exe, repo_root, py_home)
+
+
 def install_os_autostart(cfg: ServerManagerConfig, dry_run: bool = False) -> dict[str, Any]:
     """Install OS login autostart for the always-on Server Manager daemon (Windows/macOS/Linux)."""
     sys_name = platform.system().lower()
-    py_exe = sys.executable
-    repo_root = str(Path(__file__).resolve().parent.parent)
+    py_exe, repo_root, py_home = _resolve_server_manager_branded_exe()
 
     if sys_name == "windows":
         startup_dir = Path(os.environ.get("APPDATA", str(Path.home()))) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
         vbs_path = startup_dir / "RoshiServerManagerDaemon.vbs"
-        pyw_cand = Path(py_exe).with_name("pythonw.exe")
-        runner_py = str(pyw_cand if pyw_cand.exists() else py_exe)
+        if Path(py_exe).name.lower() == "python.exe":
+            pyw_cand = Path(py_exe).with_name("pythonw.exe")
+            runner_py = str(pyw_cand if pyw_cand.exists() else py_exe)
+        else:
+            runner_py = py_exe
+        env_lines = 'Set procEnv = WshShell.Environment("Process")\n'
+        if py_home:
+            env_lines += f'procEnv("PATH") = "{py_home};" & procEnv("PATH")\n'
+        env_lines += f'procEnv("PYTHONPATH") = "{repo_root}"\n'
         vbs_content = (
             'Set WshShell = CreateObject("WScript.Shell")\n'
+            f'{env_lines}'
             f'WshShell.CurrentDirectory = "{repo_root}"\n'
             f'WshShell.Run """{runner_py}"" -m server_manager_mcp.daemon serve", 0, False\n'
         )
@@ -765,7 +802,7 @@ def install_os_autostart(cfg: ServerManagerConfig, dry_run: bool = False) -> dic
             return {"status": "dry_run", "platform": "windows", "target": str(vbs_path), "content": vbs_content}
         startup_dir.mkdir(parents=True, exist_ok=True)
         vbs_path.write_text(vbs_content, encoding="utf-8")
-        return {"status": "installed", "platform": "windows", "target": str(vbs_path)}
+        return {"status": "installed", "platform": "windows", "target": str(vbs_path), "launcher": runner_py}
 
     if sys_name == "darwin":
         plist_path = Path.home() / "Library" / "LaunchAgents" / "com.roshi.server-manager.plist"

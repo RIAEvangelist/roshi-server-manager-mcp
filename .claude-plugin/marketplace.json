@@ -5,14 +5,14 @@
     "url": "https://github.com/RIAEvangelist"
   },
   "metadata": {
-    "description": "Official plugin marketplace for Roshi's Server Manager MCP \u2014 cross-platform local server & port registry, roshi.*.local hostnames, exposure audit, live traffic monitor, and Keisaku threat guardian.",
-    "version": "0.1.8"
+    "description": "Official plugin marketplace for Roshi's Server Manager MCP — cross-platform local server & port registry, roshi.*.local hostnames, exposure audit, live traffic monitor, and Keisaku threat guardian.",
+    "version": "0.2.0"
   },
   "plugins": [
     {
       "name": "roshi-server-manager-mcp",
       "description": "Register, start/stop, and audit local servers & ports, inspect local vs intranet vs internet traffic, map roshi.*.local hostnames, and strike network threats with Roshi's Keisaku.",
-      "version": "0.1.8",
+      "version": "0.2.0",
       "source": "./"
     }
   ]

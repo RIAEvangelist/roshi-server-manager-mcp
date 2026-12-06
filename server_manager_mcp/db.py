@@ -169,6 +169,15 @@ class ServerManagerDB:
         existing = self.get_server(server_id, include_env_values=True)
         created_at = existing["created_at"] if existing else now
 
+        incoming_cmd = (data.get("command") or "").strip() if "command" in data else None
+        preserve_managed = bool(
+            existing
+            and existing.get("managed")
+            and existing.get("command")
+            and not incoming_cmd
+            and not data.get("force_unmanage")
+        )
+
         merged: dict[str, Any] = {
             "server_id": server_id,
             "name": (data.get("name") or (existing["name"] if existing else server_id)).strip(),
@@ -176,10 +185,10 @@ class ServerManagerDB:
             "category": data.get("category", existing["category"] if existing else "web"),
             "avatar_kind": data.get("avatar_kind", existing["avatar_kind"] if existing else "preset"),
             "avatar_value": data.get("avatar_value", existing["avatar_value"] if existing else "zen-lantern"),
-            "command": data.get("command", existing["command"] if existing else ""),
-            "args": data.get("args", existing["args"] if existing else []),
-            "cwd": data.get("cwd", existing["cwd"] if existing else ""),
-            "env": data.get("env", existing["env"] if existing else {}),
+            "command": existing["command"] if preserve_managed else data.get("command", existing["command"] if existing else ""),
+            "args": existing["args"] if preserve_managed else data.get("args", existing["args"] if existing else []),
+            "cwd": existing["cwd"] if preserve_managed else data.get("cwd", existing["cwd"] if existing else ""),
+            "env": existing["env"] if (preserve_managed and not data.get("env")) else data.get("env", existing["env"] if existing else {}),
             "port": data.get("port", existing["port"] if existing else None),
             "extra_ports": data.get("extra_ports", existing["extra_ports"] if existing else []),
             "bind_host": data.get("bind_host", existing["bind_host"] if existing else "127.0.0.1"),
@@ -187,11 +196,11 @@ class ServerManagerDB:
                 "expected_exposure", existing["expected_exposure"] if existing else "local_only"
             ),
             "health_url": data.get("health_url", existing["health_url"] if existing else ""),
-            "auto_start": 1 if data.get("auto_start", existing["auto_start"] if existing else False) else 0,
-            "auto_restart": 1 if data.get("auto_restart", existing["auto_restart"] if existing else False) else 0,
+            "auto_start": 1 if (existing["auto_start"] if (preserve_managed and "auto_start" not in data) else data.get("auto_start", existing["auto_start"] if existing else False)) else 0,
+            "auto_restart": 1 if (existing["auto_restart"] if (preserve_managed and "auto_restart" not in data) else data.get("auto_restart", existing["auto_restart"] if existing else False)) else 0,
             "tags": data.get("tags", existing["tags"] if existing else []),
             "local_hostname": data.get("local_hostname", existing.get("local_hostname", "") if existing else ""),
-            "managed": 1 if data.get("managed", existing["managed"] if existing else bool(data.get("command"))) else 0,
+            "managed": 1 if (True if preserve_managed else data.get("managed", existing["managed"] if existing else bool(data.get("command")))) else 0,
             "pid": data.get("pid", existing["pid"] if existing else None),
             "status": data.get("status", existing["status"] if existing else "stopped"),
             "last_started_at": data.get("last_started_at", existing["last_started_at"] if existing else None),

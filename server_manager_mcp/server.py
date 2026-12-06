@@ -17,6 +17,12 @@ from .daemon import (
     start_daemon_background,
     stop_daemon_background,
 )
+from .desktop_app import (
+    APP_NAME,
+    APP_SHORT_NAME,
+    CANONICAL_HOSTNAME,
+    open_dashboard_window,
+)
 from .platform_net import install_os_autostart, remove_os_autostart
 
 mcp = MCPServer(
@@ -74,6 +80,26 @@ def manage_daemon(action: str = "status", dry_run: bool = False) -> str:
     if act == "remove_autostart":
         return _fmt(remove_os_autostart())
     return _fmt({"status": "error", "error": f"Unknown action '{action}'."})
+
+
+@mcp.tool()
+def open_dashboard(start_path: str = "/") -> str:
+    """Open Roshi's Server Manager dashboard (https://roshi.servers.local/) as an installed local PWA/Desktop App (preferred) or native chromeless app window.
+
+    Automatically starts the local daemon if needed and delegates across isolated Windows desktops.
+    """
+    cfg = load_config()
+    res = open_dashboard_window(
+        app_name=APP_NAME,
+        short_name=APP_SHORT_NAME,
+        canonical_hostname=CANONICAL_HOSTNAME,
+        port=cfg.daemon_port,
+        state_dir=cfg.state_dir,
+        ensure_daemon_fn=lambda: start_daemon_background(cfg),
+        bearer_token=cfg.daemon_token or "",
+        start_path=start_path or "/",
+    )
+    return _fmt(res)
 
 
 @mcp.tool()

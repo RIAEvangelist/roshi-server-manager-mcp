@@ -24,6 +24,19 @@ from .avatars import get_preset_asset, list_avatar_presets, save_uploaded_avatar
 from .config import ServerManagerConfig, ensure_daemon_token, load_config, mask_token, save_hosting_settings, save_settings
 from .dashboard import DASHBOARD_HTML
 from .db import ServerManagerDB
+from .desktop_app import (
+    APP_DESCRIPTION,
+    APP_NAME,
+    APP_SHORT_NAME,
+    CANONICAL_HOSTNAME,
+    SERVICE_WORKER_JS,
+    build_manifest_json,
+    dismiss_app_install_prompt,
+    get_app_install_status,
+    install_local_desktop_app,
+    is_loopback_request,
+    open_dashboard_window,
+)
 from .hostnames import MDNSResponder, collect_hostname_routes, get_hosts_sync_status, normalize_local_hostname, sync_hosts_file
 from .installer import run_ecosystem_install
 from .tls import build_client_ssl_context, build_ssl_context, ensure_roshi_tls_certs, get_ca_trust_status, install_ca_trust
@@ -619,6 +632,25 @@ def build_http_server(
                     self.end_headers()
                     return
 
+            if path == "/manifest.webmanifest":
+                data = json.dumps(build_manifest_json(APP_NAME, APP_SHORT_NAME, APP_DESCRIPTION)).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
+
+            if path == "/sw.js":
+                data = SERVICE_WORKER_JS.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Service-Worker-Allowed", "/")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
+
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -658,6 +690,22 @@ def build_http_server(
                 self._send_json({"error": "logo not found"}, status=404)
                 return
 
+            if path == "/manifest.webmanifest":
+                data = json.dumps(build_manifest_json(APP_NAME, APP_SHORT_NAME, APP_DESCRIPTION), indent=2).encode("utf-8")
+                self._send_bytes(data, "application/manifest+json; charset=utf-8")
+                return
+
+            if path == "/sw.js":
+                data = SERVICE_WORKER_JS.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Service-Worker-Allowed", "/")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
             if path.startswith("/api/v1/avatars/preset/"):
                 pid = path.rsplit("/", 1)[-1]
                 data_bytes, ctype = get_preset_asset(pid)
@@ -686,6 +734,17 @@ def build_http_server(
 
             if path == "/api/v1/hosting":
                 self._send_json(core.get_hosting_status())
+                return
+
+            if path == "/api/v1/app/status":
+                self._send_json(
+                    get_app_install_status(
+                        app_name=APP_NAME,
+                        short_name=APP_SHORT_NAME,
+                        canonical_hostname=CANONICAL_HOSTNAME,
+                        state_dir=core.cfg.state_dir,
+                    )
+                )
                 return
 
             if path == "/api/v1/doctor":
@@ -826,6 +885,60 @@ def build_http_server(
                     elif action in ("rotate_token", "rotate-token"):
                         rotate = True
                     res = core.set_hosting_mode(mode=mode, require_auth=req_auth, rotate_token=rotate)
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/app/install":
+                    if not is_loopback_request(self._client_ip(), self.headers):
+                        self._send_json(
+                            {"error": "Only local loopback requests may install the local desktop app."},
+                            status=403,
+                        )
+                        return
+                    res = install_local_desktop_app(
+                        app_name=APP_NAME,
+                        short_name=APP_SHORT_NAME,
+                        canonical_hostname=CANONICAL_HOSTNAME,
+                        port=core.cfg.daemon_port,
+                        logo_path=ASSETS_DIR / "logo.png",
+                        state_dir=core.cfg.state_dir,
+                        create_desktop_shortcut=bool(body.get("create_desktop_shortcut", True)),
+                    )
+                    self._send_json(res, status=200 if res.get("installed") else 400)
+                    return
+
+                if path == "/api/v1/app/dismiss-install":
+                    if not is_loopback_request(self._client_ip(), self.headers):
+                        self._send_json(
+                            {"error": "Only local loopback requests may dismiss the local app install prompt."},
+                            status=403,
+                        )
+                        return
+                    res = dismiss_app_install_prompt(
+                        core.cfg.state_dir,
+                        dismissed=bool(body.get("dismissed", True)),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/app/open":
+                    if not is_loopback_request(self._client_ip(), self.headers):
+                        self._send_json(
+                            {"error": "Only local loopback requests may launch the local desktop app window."},
+                            status=403,
+                        )
+                        return
+                    res = open_dashboard_window(
+                        app_name=APP_NAME,
+                        short_name=APP_SHORT_NAME,
+                        canonical_hostname=CANONICAL_HOSTNAME,
+                        port=core.cfg.daemon_port,
+                        state_dir=core.cfg.state_dir,
+                        start_path=str(body.get("path") or "/"),
+                        prefer_https=bool(body.get("prefer_https", True)),
+                        allow_daemon_delegate=False,
+                        wait_for_promote=False,
+                    )
                     self._send_json(res)
                     return
 

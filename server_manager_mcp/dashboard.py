@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-DASHBOARD_HTML = """<!DOCTYPE html>
+from .desktop_app import APP_NAME, CANONICAL_URL, render_app_install_widget
+
+_RAW_DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Roshi's Server Manager — Live Dashboard & Keisaku Watch</title>
   <link rel="icon" type="image/png" href="/assets/logo.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <style>
     :root {
       --bg: #08101c;
@@ -2117,3 +2120,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+DASHBOARD_HTML = _RAW_DASHBOARD_HTML.replace(
+    "</body>",
+    render_app_install_widget(APP_NAME, CANONICAL_URL) + "\n</body>",
+    1,
+)

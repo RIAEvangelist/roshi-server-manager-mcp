@@ -81,40 +81,36 @@ SUSPICIOUS_PATH_FRAGMENTS: tuple[str, ...] = (
     "\\programdata\\temp\\",
 )
 
-# Common browsers & high-fanout legitimate desktop apps excluded from generic fan-out noise
+# Common browsers, OS security/AV services, VPNs, dev runtimes, and high-fanout desktop apps
+# excluded from generic periodic-heartbeat (c2_beacon) and fan-out noise.
+# NOTE: Hard IOCs (Feodo C2 IPs, C2/miner ports, temp-dir paths, LOLBins) are NEVER bypassed by this list!
 HIGH_FANOUT_ALLOW_STEMS: set[str] = {
+    # Browsers & WebViews
     "chrome",
     "msedge",
+    "msedgewebview2",
     "firefox",
     "brave",
     "opera",
     "safari",
     "arc",
     "vivaldi",
+    # Editors, AI hosts & Collaboration
     "code",
+    "cursor",
     "electron",
+    "antigravity",
     "discord",
     "slack",
     "teams",
+    "signal",
+    "whatsapp",
+    "telegram",
     "spotify",
     "steam",
     "onedrive",
     "dropbox",
-    "svchost",
-    "antigravity",
-    "system",
-    "searchhost",
-    "msedgewebview2",
-    "runtimebroker",
-    "backgroundtaskhost",
-    "cloudflared",
-    "tailscaled",
-    "nordvpn-service",
-    "nordlynx",
-    "wireguard",
-    "openvpn",
-    "mullvad-daemon",
-    "protonvpn-service",
+    "syncthing",
     "copilot",
     "copilotapp",
     "m365copilot",
@@ -123,11 +119,177 @@ HIGH_FANOUT_ALLOW_STEMS: set[str] = {
     "language_server_windows_x64",
     "language_server_macos_arm",
     "language_server_linux_x64",
+    # OS core services & updaters
+    "system",
+    "svchost",
+    "searchhost",
+    "runtimebroker",
+    "backgroundtaskhost",
+    "trustedinstaller",
+    "tiworker",
+    "usocoreworker",
+    "mousocoreworker",
+    "waasmedicagent",
+    "wuauclt",
+    "googleupdate",
+    "microsoftedgeupdate",
+    "nvcontainer",
+    "nvtelemetrycontainer",
+    # OS security & known Antivirus / EDR
+    "mpdefendercoreservice",
+    "msmpeng",
+    "nissrv",
+    "securityhealthservice",
+    "smartscreen",
+    "mbamservice",
+    "bdagent",
+    "csfalconservice",
+    "sentinelagent",
+    "ekrn",
+    "clamd",
+    "freshclam",
+    # Known VPNs & Mesh Tunnels
+    "cloudflared",
+    "warp-svc",
+    "cloudflare-warp",
+    "tailscaled",
+    "tailscale-ipn",
+    "nordvpn",
+    "nordvpn-service",
+    "nordlynx",
+    "nordsec-threatprotection-service",
+    "wireguard",
+    "openvpn",
+    "openvpnserv",
+    "mullvad-daemon",
+    "mullvad-vpn",
+    "protonvpn",
+    "protonvpn-service",
+    "expressvpnd",
+    "surfshark",
+    "pia-daemon",
+    "zerotier-one",
+    "vpnagent",
+    "pangps",
+    # Common developer & local AI runtimes (still subject to temp-path & C2 IOC checks)
+    "node",
+    "deno",
+    "bun",
+    "docker",
+    "dockerd",
+    "com.docker.backend",
+    "ollama",
+    "llama-server",
+    "codex",
+    "claude",
+    "hermes",
 }
+
+# Cross-platform protected OS, antivirus, VPN, and major vendor installation path prefixes
+# (normalized lowercase with forward slashes). Suppresses generic beacon/fan-out false positives
+# while keeping hard C2 IOCs, temp-path checks, and LOLBin checks fully active.
+TRUSTED_OS_AND_VENDOR_PATH_PREFIXES: tuple[str, ...] = (
+    # Windows OS & Defender / Microsoft Security
+    "c:/programdata/microsoft/windows defender/",
+    "c:/program files/windows defender/",
+    "c:/program files/windows defender advanced threat protection/",
+    "c:/windows/system32/",
+    "c:/windows/syswow64/",
+    "c:/windows/systemapps/",
+    "c:/windows/immersivecontrolpanel/",
+    "c:/program files/windowsapps/",
+    "c:/program files/microsoft/edge",
+    "c:/program files (x86)/microsoft/edge",
+    # Windows known Antivirus / EDR
+    "c:/program files/malwarebytes/",
+    "c:/program files/bitdefender/",
+    "c:/program files/crowdstrike/",
+    "c:/program files/sentinelone/",
+    "c:/program files/eset/",
+    "c:/program files/kaspersky",
+    "c:/program files/avast software/",
+    "c:/program files/avg/",
+    "c:/program files/norton",
+    "c:/program files/mcafee/",
+    "c:/program files/sophos/",
+    "c:/program files/trend micro/",
+    "c:/program files/webroot/",
+    # Windows known VPNs & Mesh Tunnels
+    "c:/program files/nordvpn/",
+    "c:/program files (x86)/nordvpn/",
+    "c:/program files/nordsecurity/",
+    "c:/program files/tailscale/",
+    "c:/program files/wireguard/",
+    "c:/program files/openvpn/",
+    "c:/program files/mullvad vpn/",
+    "c:/program files/proton/vpn/",
+    "c:/program files/expressvpn/",
+    "c:/program files/surfshark/",
+    "c:/program files/private internet access/",
+    "c:/program files/cloudflare/cloudflare warp/",
+    "c:/program files/zerotier/",
+    "c:/program files/cisco/cisco anyconnect",
+    "c:/program files/palo alto networks/globalprotect/",
+    # Windows common browsers, GPU/vendor updaters & dev runtimes
+    "c:/program files/nodejs/",
+    "c:/program files/docker/",
+    "c:/program files/nvidia corporation/",
+    "c:/program files/google/chrome/",
+    "c:/program files/google/update/",
+    "c:/program files (x86)/google/update/",
+    "c:/program files/mozilla firefox/",
+    "c:/program files/bravesoftware/",
+    "c:/program files/microsoft vs code/",
+    # macOS OS, XProtect, Security & VPN apps
+    "/system/library/",
+    "/library/apple/",
+    "/usr/libexec/",
+    "/applications/nordvpn.app/",
+    "/applications/tailscale.app/",
+    "/applications/mullvad vpn.app/",
+    "/applications/protonvpn.app/",
+    "/applications/wireguard.app/",
+    "/applications/cloudflare warp.app/",
+    "/applications/malwarebytes.app/",
+    "/applications/little snitch.app/",
+    "/applications/lulu.app/",
+    "/applications/docker.app/",
+    "/applications/google chrome.app/",
+    "/applications/firefox.app/",
+    "/applications/safari.app/",
+    "/applications/visual studio code.app/",
+    # Linux OS daemons, AV & VPNs
+    "/usr/lib/systemd/",
+    "/lib/systemd/",
+    "/opt/crowdstrike/",
+    "/opt/sentinelone/",
+    "/opt/sophos",
+    "/opt/nordvpn/",
+    "/opt/mullvad",
+)
 
 
 def _proc_stem(name: str) -> str:
     return re.sub(r"\.exe$", "", (name or "").strip().lower())
+
+
+def is_trusted_os_or_vendor_binary(exe_path: str, process_name: str = "") -> bool:
+    """Return True if the binary lives under a protected OS, antivirus, VPN, or major vendor path
+    (excluding temp/staging paths and LOLBin shells) OR matches a known trusted service stem."""
+    norm = (exe_path or "").strip().replace("\\", "/").lower()
+    stem = _proc_stem(process_name or (Path(exe_path).name if exe_path else ""))
+
+    # Never auto-trust temp/staging executables or raw LOLBin shells
+    if norm and any(frag.replace("\\", "/") in norm for frag in SUSPICIOUS_PATH_FRAGMENTS):
+        return False
+    if stem in LOLBIN_SHELLS:
+        return False
+
+    if norm and any(norm.startswith(prefix) for prefix in TRUSTED_OS_AND_VENDOR_PATH_PREFIXES):
+        return True
+    if stem in HIGH_FANOUT_ALLOW_STEMS:
+        return True
+    return False
 
 
 def compute_file_sha256(path_str: str, cache: dict[tuple[str, float, int], str]) -> str:
@@ -476,15 +638,16 @@ class ThreatDetector:
                 )
 
             # 2e. Record new outbound connection arrivals for C2 Beaconing cadence analysis
-            # Skip pid <= 0 ("system"/unprivileged) because it aggregates unrelated OS/browser sockets together
-            if pid > 0 and out_key not in self._prev_outbound_keys:
+            # Skip pid <= 0 ("system"/unprivileged) and trusted OS/AV/VPN/runtime binaries (normal heartbeats)
+            is_trusted_bin = is_trusted_os_or_vendor_binary(exe, pname)
+            if pid > 0 and not is_trusted_bin and out_key not in self._prev_outbound_keys:
                 hits = self._beacon_hits.setdefault(out_key, deque(maxlen=32))
                 hits.append(now)
                 # Keep hits within 30 minutes
                 while hits and (now - hits[0]) > 1800:
                     hits.popleft()
                 beacon_info = self._analyze_beaconing(hits)
-                if beacon_info and stem not in HIGH_FANOUT_ALLOW_STEMS:
+                if beacon_info:
                     candidates.append(
                         self._make_candidate(
                             category="c2_beacon",
@@ -508,7 +671,7 @@ class ThreatDetector:
                     )
 
             # 2f. Exfiltration / Scan fan-out burst tracking
-            if pid > 0 and stem not in HIGH_FANOUT_ALLOW_STEMS:
+            if pid > 0 and not is_trusted_bin:
                 fw_q = self._fanout_window.setdefault(pid, deque(maxlen=150))
                 fw_q.append((now, rip, rport))
                 while fw_q and (now - fw_q[0][0]) > 60.0:

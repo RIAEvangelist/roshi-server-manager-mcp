@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import webbrowser
+from pathlib import Path
 
 from .client import ServerManagerClient
 from .config import load_config
 from .daemon import is_daemon_running, start_daemon_background, stop_daemon_background
 from .db import ServerManagerDB
+from .desktop_app import (
+    APP_NAME,
+    APP_SHORT_NAME,
+    CANONICAL_HOSTNAME,
+    install_local_desktop_app,
+    open_dashboard_window,
+)
 from .hostnames import collect_hostname_routes, get_hosts_sync_status, sync_hosts_file
 from .installer import run_ecosystem_install, run_elevated_worker
 from .platform_net import install_os_autostart, remove_os_autostart
@@ -45,12 +52,22 @@ def main() -> int:
     p_d = sub.add_parser("daemon", help="Control always-on background daemon")
     p_d.add_argument("action", choices=["start", "stop", "status", "restart", "install-autostart", "remove-autostart"])
 
-    p_host = sub.add_parser("hosting", help="Manage Server Manager Local-Only / Intranet (LAN) hosting & Bearer auth")
+    p_host = sub.add_parser("hosting", help="Manage Server Manager Local-Only / Intranet (LAN) hosting, Bearer auth, & Desktop App")
     p_host.add_argument(
         "action",
-        choices=["status", "enable-intranet", "disable-intranet", "start", "stop", "rotate-token"],
+        choices=[
+            "status",
+            "enable-intranet",
+            "disable-intranet",
+            "start",
+            "stop",
+            "rotate-token",
+            "open-dashboard",
+            "install-app",
+        ],
     )
     p_host.add_argument("--no-auth", action="store_true", help="Disable Bearer auth (not recommended for intranet)")
+    p_host.add_argument("--no-desktop-shortcut", action="store_true", help="Skip creating a Desktop shortcut during install-app")
 
     p_exp = sub.add_parser("exposure", help="Toggle exposure policy (local_only | intranet) for a server or Roshi MCP")
     p_exp.add_argument("server_id", help="Server ID or canonical Roshi MCP ID (e.g., roshi-model-manager-mcp)")
@@ -125,15 +142,16 @@ def main() -> int:
         print(json.dumps(client.get("/api/v1/doctor"), indent=2))
         return 0
     if args.cmd == "dashboard":
-        start_daemon_background(cfg)
-        trust = get_ca_trust_status(cfg)
-        hosts = get_hosts_sync_status(ServerManagerDB(cfg.db_path), daemon_port=cfg.daemon_port)
-        if trust.get("trusted") and not hosts.get("synced"):
-            url = "https://roshi.servers.localhost/"
-        else:
-            url = cfg.dashboard_url
-        print(url)
-        webbrowser.open(url)
+        res = open_dashboard_window(
+            app_name=APP_NAME,
+            short_name=APP_SHORT_NAME,
+            canonical_hostname=CANONICAL_HOSTNAME,
+            port=cfg.daemon_port,
+            state_dir=cfg.state_dir,
+            ensure_daemon_fn=lambda: start_daemon_background(cfg),
+            bearer_token=cfg.daemon_token or "",
+        )
+        print(json.dumps(res, indent=2))
         return 0
     if args.cmd == "daemon":
         if args.action == "start":
@@ -165,6 +183,29 @@ def main() -> int:
             print(json.dumps(client.set_hosting(mode="local_only"), indent=2))
         elif act == "rotate-token":
             print(json.dumps(client.set_hosting(rotate_token=True), indent=2))
+        elif act == "open-dashboard":
+            res = open_dashboard_window(
+                app_name=APP_NAME,
+                short_name=APP_SHORT_NAME,
+                canonical_hostname=CANONICAL_HOSTNAME,
+                port=cfg.daemon_port,
+                state_dir=cfg.state_dir,
+                ensure_daemon_fn=lambda: start_daemon_background(cfg),
+                bearer_token=cfg.daemon_token or "",
+            )
+            print(json.dumps(res, indent=2))
+        elif act == "install-app":
+            logo_path = Path(__file__).resolve().parent.parent / "assets" / "logo.png"
+            res = install_local_desktop_app(
+                app_name=APP_NAME,
+                short_name=APP_SHORT_NAME,
+                canonical_hostname=CANONICAL_HOSTNAME,
+                port=cfg.daemon_port,
+                logo_path=logo_path,
+                state_dir=cfg.state_dir,
+                create_desktop_shortcut=not args.no_desktop_shortcut,
+            )
+            print(json.dumps(res, indent=2))
         return 0
     if args.cmd == "exposure":
         print(

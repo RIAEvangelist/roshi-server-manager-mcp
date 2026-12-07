@@ -17,7 +17,7 @@ from .platform_net import get_primary_lan_ipv4, is_admin_or_root, is_loopback_ip
 MANAGED_START = "# >>> ROSHI SERVER MANAGER HOSTNAMES >>>"
 MANAGED_END = "# <<< ROSHI SERVER MANAGER HOSTNAMES <<<"
 
-# Canonical local hostnames for all 11 Roshi / TWiN MCPs
+# Canonical local hostnames for all 13 Roshi / TWiN MCPs
 CANONICAL_ROSHI_HOSTNAMES: dict[str, str] = {
     "roshi-speech-mcp": "roshi.speech.local",
     "roshi-model-manager-mcp": "roshi.models.local",
@@ -31,6 +31,8 @@ CANONICAL_ROSHI_HOSTNAMES: dict[str, str] = {
     "roshi-diarization-mcp": "roshi.diarization.local",
     "roshi-one-legal-mcp": "roshi.onelegal.local",
     "roshi-environment-mcp": "roshi.env.local",
+    "roshi-disk-space-mcp": "roshi.disk.local",
+    "roshi-tyler-tech-mcp": "roshi.tyler.local",
 }
 
 # Canonical sibling Roshi MCP daemons (server_id, display_name, hostname, default_port)
@@ -45,7 +47,133 @@ CANONICAL_ROSHI_SIBLINGS: tuple[tuple[str, str, str, int], ...] = (
     ("roshi-transcription-mcp", "Roshi's Transcription MCP", "roshi.transcription.local", 8791),
     ("roshi-one-legal-mcp", "Roshi's One Legal MCP", "roshi.onelegal.local", 8794),
     ("roshi-environment-mcp", "Roshi's Environment Manager", "roshi.env.local", 8795),
+    ("roshi-disk-space-mcp", "Roshi's Disk Space MCP", "roshi.disk.local", 8797),
+    ("roshi-tyler-tech-mcp", "Roshi's Tyler Tech MCP", "roshi.tyler.local", 8798),
 )
+
+# Canonical daemon launch specs for on-demand socket activation when a PWA/browser visits https://roshi.<service>.local/
+ROSHI_MCP_DAEMON_SPECS: dict[str, dict[str, Any]] = {
+    "roshi-speech-mcp": {
+        "name": "Roshi's Speech MCP",
+        "hostname": "roshi.speech.local",
+        "port": 8765,
+        "health_path": "/health",
+        "args": ["-m", "speech_mcp.cli", "serve", "--host", "127.0.0.1", "--port", "8765"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+    "roshi-model-manager-mcp": {
+        "name": "Roshi's Model Manager MCP",
+        "hostname": "roshi.models.local",
+        "port": 8780,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "model_manager_mcp.daemon"],
+        "category": "ai",
+        "avatar_preset": "ai-shrine",
+        "auto_start": True,
+    },
+    "roshi-agent-board-mcp": {
+        "name": "Roshi's Agent Board MCP",
+        "hostname": "roshi.board.local",
+        "port": 8785,
+        "health_path": "/api/health",
+        "args": ["run_cli.py", "daemon-run"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": True,
+    },
+    "roshi-recorder-mcp": {
+        "name": "Roshi's Recorder MCP",
+        "hostname": "roshi.recorder.local",
+        "port": 8786,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "recorder_mcp.cli", "hosting", "serve", "--port", "8786"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+    "roshi-signal-mcp": {
+        "name": "Roshi's Signal MCP",
+        "hostname": "roshi.signal.local",
+        "port": 8787,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "signal_mcp.cli", "hosting", "serve", "--port", "8787"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+    "roshi-google-chat-mcp": {
+        "name": "Roshi's Google Chat MCP",
+        "hostname": "roshi.chat.local",
+        "port": 8788,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "gchat_mcp.cli", "hosting", "serve", "--port", "8788"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+    "roshi-google-messages-mcp": {
+        "name": "Roshi's Google Messages MCP",
+        "hostname": "roshi.messages.local",
+        "port": 8789,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "gmessages_mcp.cli", "hosting", "serve", "--port", "8789"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+    "roshi-transcription-mcp": {
+        "name": "Roshi's Transcription MCP",
+        "hostname": "roshi.transcription.local",
+        "port": 8791,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "diarization_mcp.cli", "hosting", "serve", "--port", "8791"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+    "roshi-one-legal-mcp": {
+        "name": "Roshi's One Legal MCP",
+        "hostname": "roshi.onelegal.local",
+        "port": 8794,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "one_legal_mcp.cli", "dashboard", "--host", "127.0.0.1", "--port", "8794"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+    "roshi-environment-mcp": {
+        "name": "Roshi's Environment MCP",
+        "hostname": "roshi.env.local",
+        "port": 8795,
+        "health_path": "/api/v1/health",
+        "args": ["run_cli.py", "daemon-run", "--host", "127.0.0.1", "--port", "8795"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": True,
+    },
+    "roshi-disk-space-mcp": {
+        "name": "Roshi's Disk Space MCP",
+        "hostname": "roshi.disk.local",
+        "port": 8797,
+        "health_path": "/api/v1/health",
+        "args": ["run_cli.py", "serve", "--port", "8797"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+    "roshi-tyler-tech-mcp": {
+        "name": "Roshi's Tyler Tech MCP",
+        "hostname": "roshi.tyler.local",
+        "port": 8798,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "tyler_tech_mcp.cli", "dashboard", "--host", "127.0.0.1", "--port", "8798"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+}
 
 
 def get_hosts_file_path() -> Path:

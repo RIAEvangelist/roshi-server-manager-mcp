@@ -21,6 +21,13 @@ import httpx
 import psutil
 
 from .avatars import get_preset_asset, list_avatar_presets, save_uploaded_avatar
+from .browser_profiles import (
+    launch_browser_with_profile,
+    list_all_browser_profiles_summary,
+    remove_account_profile_mapping,
+    resolve_profile_for_account,
+    save_account_profile_mapping,
+)
 from .config import ServerManagerConfig, ensure_daemon_token, load_config, mask_token, save_hosting_settings, save_settings
 from .dashboard import DASHBOARD_HTML
 from .db import ServerManagerDB
@@ -64,6 +71,7 @@ from .scanner import scan_listening_ports
 from .supervisor import ServerSupervisor
 from .threat_detector import ThreatDetector
 from .traffic import NetworkTrafficMonitor
+from .twin_bridge import TwinBridgeHub, ensure_native_messaging_registered
 
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
@@ -78,8 +86,11 @@ class DaemonCore:
         self.supervisor = ServerSupervisor(cfg, self.db)
         self.traffic = NetworkTrafficMonitor(self.db)
         self.detector = ThreatDetector(cfg, self.db)
+        self.twin_bridge = TwinBridgeHub(daemon_port=cfg.daemon_port)
 
         self._lock = threading.RLock()
+        self._wake_locks: dict[str, threading.Lock] = {}
+        self._wake_last_spawn: dict[str, float] = {}
         self._stop_event = threading.Event()
         self._monitor_thread: threading.Thread | None = None
         self._last_scan: dict[str, Any] = {}
@@ -381,10 +392,117 @@ class DaemonCore:
         except Exception:
             pass
 
+    def _is_loopback_port_open(self, port: int, host: str = "127.0.0.1") -> bool:
+        import socket
+
+        try:
+            with socket.create_connection((host, int(port)), timeout=0.18):
+                return True
+        except OSError:
+            return False
+
+    def wake_on_demand_service(self, target: dict[str, Any], wait_timeout: float = 3.2) -> dict[str, Any]:
+        """Socket-activation style on-demand daemon wake when a PWA/browser hits https://roshi.<service>.local/."""
+        sid = str(target.get("server_id") or "").strip()
+        port = int(target.get("port") or 0)
+        if not sid or not port or sid == "roshi-server-manager-mcp":
+            return {"awake": False, "waking": False, "error": "Unsupported wake target"}
+
+        if self._is_loopback_port_open(port):
+            return {"awake": True, "waking": False}
+
+        with self._lock:
+            wlock = self._wake_locks.setdefault(sid, threading.Lock())
+
+        with wlock:
+            if self._is_loopback_port_open(port):
+                return {"awake": True, "waking": False}
+
+            now = time.monotonic()
+            last_spawn = self._wake_last_spawn.get(sid, 0.0)
+            spawn_error = ""
+
+            # Single-flight cooldown: avoid spawning duplicate daemons if already booting
+            if (now - last_spawn) >= 8.0:
+                srv = self.db.get_server(sid, include_env_values=True)
+                if not srv or not srv.get("command"):
+                    # Auto-resolve from canonical Roshi MCP daemon specs + installed plugin directory
+                    from .hostnames import ROSHI_MCP_DAEMON_SPECS
+                    from .process_identity import compact_launcher_env, ensure_branded_launcher
+
+                    spec = ROSHI_MCP_DAEMON_SPECS.get(sid)
+                    if spec:
+                        inst_dir = Path.home() / ".gemini" / "config" / "plugins" / sid
+                        if inst_dir.exists():
+                            venv_dir = Path.home() / ".cache" / sid / "venv"
+                            logo_png = inst_dir / "assets" / "logo.png"
+                            exe, _extra = ensure_branded_launcher(
+                                plugin_id=sid,
+                                display_name=spec["name"],
+                                venv_dir=venv_dir,
+                                logo_png_path=logo_png if logo_png.exists() else None,
+                            )
+                            if exe.exists():
+                                existing = srv or {}
+                                srv = self.supervisor.register_server(
+                                    {
+                                        "server_id": sid,
+                                        "name": spec["name"],
+                                        "blurb": existing.get("blurb") or f"Roshi MCP service ({spec['hostname']})",
+                                        "local_hostname": spec["hostname"],
+                                        "port": existing.get("port") or spec["port"],
+                                        "bind_host": existing.get("bind_host") or "127.0.0.1",
+                                        "expected_exposure": existing.get("expected_exposure") or "local_only",
+                                        "category": spec["category"],
+                                        "avatar_kind": "preset",
+                                        "avatar_value": spec["avatar_preset"],
+                                        "health_url": f"https://{spec['hostname']}{spec['health_path']}",
+                                        "command": str(exe),
+                                        "args": list(spec["args"]),
+                                        "cwd": str(inst_dir),
+                                        "env": compact_launcher_env(inst_dir, venv_dir),
+                                        "tags": ["roshi-mcp", "twin", "on-demand-wake"],
+                                        "managed": True,
+                                        "auto_start": bool(spec.get("auto_start", False)),
+                                        "auto_restart": bool(spec.get("auto_start", False)),
+                                        "allow_port_conflict": True,
+                                    }
+                                )
+
+                if srv and srv.get("command"):
+                    try:
+                        # Clear stale running status if PID died so start_server launches cleanly
+                        if srv.get("status") == "running":
+                            self.db.update_server_runtime(sid, status="stopped", clear_pid=True)
+                        self._wake_last_spawn[sid] = time.monotonic()
+                        self.supervisor.start_server(sid)
+                    except Exception as exc:
+                        spawn_error = str(exc)
+                else:
+                    return {"awake": False, "waking": False, "error": f"No launch command or installed plugin found for '{sid}'."}
+
+        # Wait outside the per-service lock up to wait_timeout so parallel requests benefit immediately
+        deadline = time.monotonic() + max(0.2, float(wait_timeout))
+        while time.monotonic() < deadline:
+            if self._is_loopback_port_open(port):
+                return {"awake": True, "waking": False}
+            time.sleep(0.12)
+
+        return {"awake": False, "waking": not bool(spawn_error), "error": spawn_error}
+
     def start_monitor(self) -> None:
         if self._monitor_thread and self._monitor_thread.is_alive():
             return
         self._ensure_core_boot_quartet_registered()
+        if not (
+            os.environ.get("ROSHI_DISABLE_AUTOSTART", "").strip().lower() in ("1", "true", "yes")
+            or os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
+            or os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            try:
+                ensure_native_messaging_registered(daemon_port=self.cfg.daemon_port)
+            except Exception:
+                pass
         self.supervisor.auto_start_configured_servers()
 
         def _loop() -> None:
@@ -688,7 +806,88 @@ def build_http_server(
                     or self.path.split("?", 1)[0].rstrip("/").endswith(("/events/stream", "/stream", "/events"))
                 )
             )
-            try:
+            def _render_waking_html(service_name: str, hostname: str) -> bytes:
+                import html as _html
+
+                safe_name = _html.escape(service_name or hostname or "Roshi App")
+                safe_host = _html.escape(hostname or "")
+                return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Starting {safe_name}…</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 35%, #111d30 0%, #08101c 75%);
+    color: #e6eef8; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }}
+  .card {{
+    text-align: center; padding: 36px 40px; border-radius: 18px; max-width: 420px; width: 90%;
+    background: rgba(14, 23, 38, 0.92); border: 1px solid rgba(212, 168, 83, 0.35);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  }}
+  .enso {{
+    width: 58px; height: 58px; margin: 0 auto 20px; border-radius: 50%;
+    border: 4px solid rgba(212, 168, 83, 0.18); border-top-color: #d4a853; border-right-color: #f0c975;
+    animation: spin 0.95s linear infinite;
+  }}
+  @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+  h1 {{ margin: 0 0 8px; font-size: 20px; font-weight: 700; color: #f8fafc; }}
+  p {{ margin: 0 0 18px; font-size: 14px; color: #9aa9be; line-height: 1.5; }}
+  .host {{
+    display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px;
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    color: #d4a853; background: rgba(212, 168, 83, 0.12); border: 1px solid rgba(212, 168, 83, 0.3);
+  }}
+  button {{
+    display: none; margin-top: 16px; padding: 8px 18px; border-radius: 10px; cursor: pointer;
+    background: #d4a853; color: #08101c; border: none; font-weight: 700; font-size: 13px;
+  }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="enso" id="spinner"></div>
+    <h1>Waking {safe_name}…</h1>
+    <p id="msg">Starting the local Roshi service on demand. Your app will open automatically in a moment.</p>
+    <div class="host">https://{safe_host}/</div>
+    <div><button id="retry" onclick="location.reload()">Retry Now</button></div>
+  </div>
+  <script>
+    (function() {{
+      var attempts = 0;
+      var maxAttempts = 35;
+      function poll() {{
+        attempts++;
+        fetch(window.location.href, {{ method: "HEAD", cache: "no-store" }})
+          .then(function(r) {{
+            if (r.ok || (r.status >= 200 && r.status < 500)) {{
+              window.location.reload();
+              return;
+            }}
+            next();
+          }})
+          .catch(next);
+      }}
+      function next() {{
+        if (attempts >= maxAttempts) {{
+          document.getElementById("msg").textContent = "This service is taking longer than expected to start.";
+          document.getElementById("spinner").style.animationPlayState = "paused";
+          document.getElementById("retry").style.display = "inline-block";
+          return;
+        }}
+        setTimeout(poll, 750);
+      }}
+      setTimeout(poll, 650);
+    }})();
+  </script>
+</body>
+</html>""".encode("utf-8")
+
+            def _do_proxy_once() -> bool:
                 if is_sse_req:
                     sse_timeout = httpx.Timeout(connect=10.0, read=None, write=10.0, pool=10.0)
                     with httpx.Client(timeout=sse_timeout, trust_env=False, follow_redirects=False) as client:
@@ -738,6 +937,54 @@ def build_http_server(
                     self.send_header("Content-Length", str(len(resp.content)))
                     self.end_headers()
                     self.wfile.write(resp.content)
+                return True
+
+            is_html_nav = method == "GET" and ("text/html" in accept_hdr or self.path in ("/", "/index.html"))
+            try:
+                return _do_proxy_once()
+            except (httpx.ConnectError, httpx.ConnectTimeout, ConnectionRefusedError, OSError) as exc:
+                wake = core.wake_on_demand_service(target, wait_timeout=3.2 if is_html_nav else 1.5)
+                if wake.get("awake"):
+                    try:
+                        return _do_proxy_once()
+                    except Exception as exc2:
+                        exc = exc2
+                if wake.get("waking"):
+                    if method == "HEAD":
+                        self.send_response(503)
+                        self.send_header("Retry-After", "1")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    elif is_html_nav:
+                        html_bytes = _render_waking_html(str(target.get("name") or ""), str(target.get("hostname") or ""))
+                        self.send_response(503)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Retry-After", "1")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(html_bytes)))
+                        self.end_headers()
+                        self.wfile.write(html_bytes)
+                    else:
+                        self._send_json(
+                            {
+                                "status": "waking",
+                                "service": target.get("name"),
+                                "hostname": target.get("hostname"),
+                                "retry_after_seconds": 1,
+                            },
+                            status=503,
+                        )
+                    return True
+                if method == "HEAD":
+                    self.send_response(502)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._send_json(
+                        {"error": f"Upstream '{target['name']}' ({target['hostname']} -> :{target['port']}) unreachable: {exc}"},
+                        status=502,
+                    )
             except Exception as exc:
                 if method == "HEAD":
                     self.send_response(502)
@@ -807,6 +1054,23 @@ def build_http_server(
                 return
 
             self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            origin = (self.headers.get("Origin") or "").strip()
+            is_ext_origin = origin.startswith(("chrome-extension://", "moz-extension://"))
+            if parsed.path.startswith("/api/v1/twin-bridge/") and is_loopback_ip(self._client_ip()) and is_ext_origin:
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                self.send_header("Access-Control-Max-Age", "300")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(405)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -976,6 +1240,74 @@ def build_http_server(
 
             if path == "/api/v1/tls":
                 self._send_json(get_ca_trust_status(core.cfg, port_443_active=core.port_443_active))
+                return
+
+            if path == "/api/v1/browser/profiles":
+                browser_q = (qs.get("browser") or [""])[0].strip() or None
+                account_q = (qs.get("account") or [""])[0].strip() or None
+                mcp_q = (qs.get("mcp_id") or [""])[0].strip()
+                out = list_all_browser_profiles_summary(browser_id=browser_q)
+                if account_q:
+                    out["resolved"] = resolve_profile_for_account(
+                        account_hint=account_q,
+                        browser_id=browser_q or out["preferred_browser"],
+                        mcp_id=mcp_q,
+                    )
+                self._send_json(out)
+                return
+
+            if path == "/api/v1/twin-bridge/status":
+                browser_q = (qs.get("browser") or [""])[0].strip() or None
+                pdir_q = (qs.get("profile_directory") or [""])[0].strip() or None
+                account_q = (qs.get("account_hint") or [""])[0].strip() or None
+                mcp_q = (qs.get("mcp_id") or [""])[0].strip()
+                self._send_json(
+                    core.twin_bridge.status(
+                        browser=browser_q,
+                        profile_directory=pdir_q,
+                        account_hint=account_q,
+                        mcp_id=mcp_q,
+                    )
+                )
+                return
+
+            if path == "/api/v1/twin-bridge/stream":
+                if not is_loopback_ip(self._client_ip()):
+                    self._send_json({"error": "TWiN's Bridge stream is loopback-only."}, status=403)
+                    return
+                if not core.twin_bridge.verify_bearer(self.headers.get("Authorization", "")):
+                    self._send_json({"error": "Unauthorized TWiN's Bridge stream."}, status=401)
+                    return
+                sid = (qs.get("session_id") or [""])[0].strip()
+                sess = core.twin_bridge.get_session(sid)
+                if sess is None:
+                    self._send_json({"error": "Unknown TWiN's Bridge session_id."}, status=404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                try:
+                    self.wfile.write(b": twin-bridge-stream-ready\n\n")
+                    self.wfile.flush()
+                    while not core._stop_event.is_set() and core.twin_bridge.get_session(sid) is sess:
+                        try:
+                            cmd = sess.command_queue.get_nowait()
+                        except Exception:
+                            cmd = None
+                        if cmd is not None:
+                            data_str = json.dumps(cmd, separators=(",", ":"), default=str)
+                            self.wfile.write(f"event: command\ndata: {data_str}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            continue
+                        with sess.cond:
+                            sess.cond.wait(timeout=10.0)
+                        if sess.command_queue.empty():
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
                 return
 
             if path == "/api/v1/tls/ca.crt":
@@ -1263,6 +1595,128 @@ def build_http_server(
                     self._send_json(res)
                     return
 
+                if path == "/api/v1/browser/profiles/map":
+                    if not is_loopback_request(self.client_address[0]):
+                        self._send_json({"error": "Browser profile mapping is loopback-only."}, status=403)
+                        return
+                    action_m = str(body.get("action") or "map").strip().lower()
+                    if action_m == "unmap":
+                        res = remove_account_profile_mapping(
+                            str(body.get("account_key") or ""),
+                            mcp_id=str(body.get("mcp_id") or ""),
+                        )
+                    else:
+                        res = save_account_profile_mapping(
+                            str(body.get("account_key") or ""),
+                            str(body.get("profile_directory") or ""),
+                            browser_id=str(body.get("browser") or "chrome"),
+                            mcp_id=str(body.get("mcp_id") or ""),
+                        )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/browser/open":
+                    if not is_loopback_request(self.client_address[0]):
+                        self._send_json({"error": "Browser launch is loopback-only."}, status=403)
+                        return
+                    res = launch_browser_with_profile(
+                        str(body.get("url") or ""),
+                        browser_id=body.get("browser"),
+                        profile_directory=body.get("profile_directory"),
+                        account_hint=body.get("account_hint"),
+                        mcp_id=str(body.get("mcp_id") or ""),
+                        new_window=bool(body.get("new_window", False)),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path in (
+                    "/api/v1/twin-bridge/register",
+                    "/api/v1/twin-bridge/heartbeat",
+                    "/api/v1/twin-bridge/unregister",
+                    "/api/v1/twin-bridge/reply",
+                    "/api/v1/twin-bridge/dispatch",
+                ):
+                    if not is_loopback_ip(self._client_ip()):
+                        self._send_json({"error": "TWiN's Bridge endpoints are strictly loopback-only."}, status=403)
+                        return
+                    if not core.twin_bridge.verify_bearer(self.headers.get("Authorization", "")):
+                        self._send_json({"error": "Unauthorized TWiN's Bridge request."}, status=401)
+                        return
+                    if path == "/api/v1/twin-bridge/register":
+                        self._send_json(core.twin_bridge.register_session(body))
+                        return
+                    if path == "/api/v1/twin-bridge/heartbeat":
+                        self._send_json(core.twin_bridge.heartbeat_session(body))
+                        return
+                    if path == "/api/v1/twin-bridge/unregister":
+                        self._send_json(core.twin_bridge.unregister_session(str(body.get("session_id") or "")))
+                        return
+                    if path == "/api/v1/twin-bridge/reply":
+                        self._send_json(core.twin_bridge.resolve_reply(body))
+                        return
+                    if path == "/api/v1/twin-bridge/dispatch":
+                        code, res = core.twin_bridge.dispatch_command(
+                            str(body.get("action") or ""),
+                            body.get("params") if isinstance(body.get("params"), dict) else {},
+                            session_id=body.get("session_id"),
+                            browser=body.get("browser"),
+                            profile_directory=body.get("profile_directory"),
+                            account_hint=body.get("account_hint"),
+                            mcp_id=str(body.get("mcp_id") or ""),
+                            timeout=float(body.get("timeout") or 45.0),
+                        )
+                        self._send_json(res, status=code)
+                        return
+
+                if path == "/api/v1/twin-bridge/register-origin":
+                    if not is_loopback_ip(self._client_ip()):
+                        self._send_json({"error": "Origin registration is loopback-only."}, status=403)
+                        return
+                    origin_hdr = (self.headers.get("Origin") or "").strip()
+                    code, res = core.twin_bridge.register_extension_origin(
+                        str(body.get("extension_id") or ""),
+                        origin_header=origin_hdr,
+                        require_manifest_match=bool(body.get("require_manifest_match", True)),
+                    )
+                    if origin_hdr.startswith(("chrome-extension://", "moz-extension://")):
+                        raw_bytes = json.dumps(res, default=str).encode("utf-8")
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Access-Control-Allow-Origin", origin_hdr)
+                        self.send_header("Content-Length", str(len(raw_bytes)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(raw_bytes)
+                        return
+                    self._send_json(res, status=code)
+                    return
+
+                if path == "/api/v1/twin-bridge/install-native-host":
+                    if not is_loopback_ip(self._client_ip()):
+                        self._send_json({"error": "Native host install is loopback-only."}, status=403)
+                        return
+                    ext_ids = body.get("extension_ids") if isinstance(body.get("extension_ids"), list) else None
+                    res = ensure_native_messaging_registered(
+                        daemon_port=core.cfg.daemon_port,
+                        extra_extension_ids=[str(x) for x in ext_ids] if ext_ids else None,
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    core.twin_bridge.refresh_auth()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/twin-bridge/bind-profile":
+                    if not is_loopback_ip(self._client_ip()):
+                        self._send_json({"error": "Profile binding is loopback-only."}, status=403)
+                        return
+                    res = core.twin_bridge.bind_session_profile(
+                        str(body.get("session_id") or ""),
+                        str(body.get("profile_directory") or ""),
+                    )
+                    self._send_json(res, status=200 if res.get("ok") else 404)
+                    return
+
                 if path == "/api/v1/tls/trust":
                     res = install_ca_trust(
                         core.cfg,
@@ -1334,6 +1788,14 @@ def build_http_server(
     class ReusableThreadingHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True
         daemon_threads = True
+
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            import ssl as _ssl
+
+            _, exc, _ = sys.exc_info()
+            if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError, _ssl.SSLError)):
+                return
+            super().handle_error(request, client_address)
 
     return ReusableThreadingHTTPServer((bind_host, bind_port), Handler)
 

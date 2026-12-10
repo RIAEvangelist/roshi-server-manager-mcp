@@ -500,3 +500,187 @@ def install_ca_trust(cfg: ServerManagerConfig, hostnames: list[str] | set[str], 
         "system_command": sudo_hint,
         "trust": get_ca_trust_status(cfg),
     }
+
+
+def _pem_cert_to_der(pem_bytes: bytes) -> bytes:
+    """Extract raw DER bytes from the first PEM certificate block (pure stdlib)."""
+    import base64
+
+    lines = [
+        l.strip()
+        for l in pem_bytes.decode("ascii", errors="ignore").splitlines()
+        if l.strip() and not l.strip().startswith("-----")
+    ]
+    return base64.b64decode("".join(lines)) if lines else b""
+
+
+def get_ca_cert_fingerprint_sha256(ca_crt_path: Path) -> str:
+    """Return colon-separated SHA-256 fingerprint of the public Root CA cert for visual verification."""
+    import hashlib
+
+    if not ca_crt_path.is_file():
+        return ""
+    der = _pem_cert_to_der(ca_crt_path.read_bytes())
+    if not der:
+        return ""
+    digest = hashlib.sha256(der).hexdigest().upper()
+    return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))
+
+
+def build_ios_mobileconfig(ca_crt_path: Path, *, machine_name: str = "") -> bytes:
+    """Build a valid Apple `.mobileconfig` XML profile embedding the public Roshi Local Root CA."""
+    import base64
+    import html as _html
+    import uuid
+
+    der = _pem_cert_to_der(ca_crt_path.read_bytes()) if ca_crt_path.is_file() else b""
+    b64 = base64.b64encode(der).decode("ascii")
+    # Wrap at 64 chars for clean XML plist readability
+    b64_wrapped = "\n".join(b64[i : i + 64] for i in range(0, len(b64), 64))
+    host_label = _html.escape(machine_name.strip() or "Local Host")
+    cert_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"roshi-local-ca-cert:{b64[:32]}"))
+    prof_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"roshi-local-ca-profile:{b64[:32]}"))
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadCertificateFileName</key>
+      <string>roshi-local-ca.crt</string>
+      <key>PayloadContent</key>
+      <data>
+{b64_wrapped}
+      </data>
+      <key>PayloadDescription</key>
+      <string>Trusts local HTTPS dashboards hosted by Roshi MCPs on {host_label}.</string>
+      <key>PayloadDisplayName</key>
+      <string>{_html.escape(CA_COMMON_NAME)}</string>
+      <key>PayloadIdentifier</key>
+      <string>local.roshi.ca.cert</string>
+      <key>PayloadType</key>
+      <string>com.apple.security.root</string>
+      <key>PayloadUUID</key>
+      <string>{cert_uuid}</string>
+      <key>PayloadVersion</key>
+      <integer>1</integer>
+    </dict>
+  </array>
+  <key>PayloadDescription</key>
+  <string>1-time public Root CA certificate for trusted local HTTPS &amp; installable PWAs across Roshi MCPs on {host_label}.</string>
+  <key>PayloadDisplayName</key>
+  <string>Roshi Local HTTPS ({host_label})</string>
+  <key>PayloadIdentifier</key>
+  <string>local.roshi.ca.profile</string>
+  <key>PayloadOrganization</key>
+  <string>Roshi / TWiN Local Ecosystem</string>
+  <key>PayloadRemovalDisallowed</key>
+  <false/>
+  <key>PayloadType</key>
+  <string>Configuration</string>
+  <key>PayloadUUID</key>
+  <string>{prof_uuid}</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+</dict>
+</plist>
+"""
+    return xml.encode("utf-8")
+
+
+def render_trust_bootstrap_html(*, fingerprint_sha256: str, machine_name: str = "", lan_ip: str = "") -> bytes:
+    """Render sleek dark-gold LAN-only certificate install guide for iOS, Android, macOS, Windows, and Linux."""
+    import html as _html
+
+    safe_host = _html.escape(machine_name.strip() or "this computer")
+    safe_fp = _html.escape(fingerprint_sha256 or "unavailable")
+    safe_ip = _html.escape(lan_ip or "")
+    doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Trust Roshi Local HTTPS Certificate</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 25%, #111d30 0%, #08101c 75%);
+    color: #e6eef8; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    padding: 18px;
+  }}
+  .card {{
+    width: 100%; max-width: 500px; padding: 26px 24px; border-radius: 18px;
+    background: rgba(14, 23, 38, 0.95); border: 1px solid rgba(212, 168, 83, 0.36);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  }}
+  .pill {{
+    display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    color: #7dd3fc; background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.34);
+    margin-bottom: 10px;
+  }}
+  h1 {{ margin: 0 0 8px; font-size: 21px; color: #f8fafc; }}
+  p {{ margin: 0 0 14px; font-size: 13.5px; color: #9aa9be; line-height: 1.5; }}
+  .btns {{ display: flex; flex-direction: column; gap: 10px; margin: 16px 0; }}
+  a.btn {{
+    display: block; text-align: center; text-decoration: none; padding: 12px 16px; border-radius: 10px;
+    font-weight: 700; font-size: 14px;
+  }}
+  a.btn-primary {{ background: linear-gradient(135deg, #d4a853, #e6c278); color: #08101c; }}
+  a.btn-secondary {{ background: #132035; color: #e6eef8; border: 1px solid #2b3c54; }}
+  .steps {{
+    background: #08101c; border: 1px solid #1e2d44; border-radius: 12px; padding: 14px 16px;
+    font-size: 13px; color: #c7d4e6; line-height: 1.55; margin-top: 12px;
+  }}
+  .steps h3 {{ margin: 0 0 6px; font-size: 13px; color: #f3d285; }}
+  .steps ol {{ margin: 0; padding-left: 18px; }}
+  .fp {{
+    margin-top: 14px; padding: 10px 12px; border-radius: 10px; background: rgba(8,16,28,0.85);
+    border: 1px solid rgba(255,255,255,0.08); font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 11px; color: #9aa9be; word-break: break-all;
+  }}
+  .fp strong {{ display: block; color: #e6eef8; font-family: system-ui, sans-serif; margin-bottom: 4px; font-size: 11.5px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="pill">LOCAL LAN HTTPS SETUP &bull; PUBLIC CERT ONLY</div>
+    <h1>Trust Roshi Local HTTPS</h1>
+    <p>Install this 1-time public Root CA certificate from <strong>{safe_host}</strong>{f" ({safe_ip})" if safe_ip else ""} to unlock green-padlock HTTPS and <strong>Add to Home Screen (PWA)</strong> across all Roshi MCPs on your Wi-Fi.</p>
+    <div class="btns">
+      <a class="btn btn-primary" id="ios-btn" href="/trust/roshi-local-ca.mobileconfig">Download for iPhone / iPad / Mac (.mobileconfig)</a>
+      <a class="btn btn-secondary" id="crt-btn" href="/trust/roshi-local-ca.crt">Download for Android / Windows / Linux (.crt)</a>
+    </div>
+    <div class="steps" id="os-steps"></div>
+    <div class="fp">
+      <strong>SHA-256 Certificate Fingerprint (verify matches host PC):</strong>
+      {safe_fp}
+    </div>
+  </div>
+  <script>
+    (function(){{
+      var ua = navigator.userAgent || '';
+      var box = document.getElementById('os-steps');
+      var iosBtn = document.getElementById('ios-btn');
+      var crtBtn = document.getElementById('crt-btn');
+      if (/iPhone|iPad|iPod/i.test(ua)) {{
+        box.innerHTML = '<h3>iPhone / iPad (2 quick steps)</h3><ol><li>Tap the gold <strong>.mobileconfig</strong> button above and tap <strong>Allow</strong>.</li><li>Open <strong>Settings &rarr; Profile Downloaded &rarr; Install</strong>, then enable trust at <strong>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</strong>.</li></ol>';
+      }} else if (/Android/i.test(ua)) {{
+        iosBtn.className = 'btn btn-secondary'; crtBtn.className = 'btn btn-primary';
+        box.innerHTML = '<h3>Android (2 quick steps)</h3><ol><li>Tap the gold <strong>.crt</strong> button above to download <code>roshi-local-ca.crt</code>.</li><li>Open <strong>Settings &rarr; Security &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; CA certificate</strong> and pick the file.</li></ol>';
+      }} else if (/Macintosh/i.test(ua)) {{
+        box.innerHTML = '<h3>macOS</h3><ol><li>Download <strong>.mobileconfig</strong> (or <strong>.crt</strong>), open it in <strong>System Settings &rarr; Profiles</strong> or <strong>Keychain Access</strong>, and set to <strong>Always Trust</strong>.</li></ol>';
+      }} else if (/Windows/i.test(ua)) {{
+        iosBtn.className = 'btn btn-secondary'; crtBtn.className = 'btn btn-primary';
+        box.innerHTML = '<h3>Windows (No Admin Required)</h3><ol><li>Download <strong>roshi-local-ca.crt</strong> above.</li><li>Double-click &rarr; <strong>Install Certificate &rarr; Current User &rarr; Place in Trusted Root Certification Authorities</strong> (or run <code>certutil -user -addstore Root roshi-local-ca.crt</code>).</li></ol>';
+      }} else {{
+        iosBtn.className = 'btn btn-secondary'; crtBtn.className = 'btn btn-primary';
+        box.innerHTML = '<h3>Linux / Other Devices</h3><ol><li>Download <strong>roshi-local-ca.crt</strong> and install it into your OS/browser CA store (e.g. <code>sudo cp roshi-local-ca.crt /usr/local/share/ca-certificates/ &amp;&amp; sudo update-ca-certificates</code>).</li></ol>';
+      }}
+    }})();
+  </script>
+</body>
+</html>"""
+    return doc.encode("utf-8")

@@ -48,15 +48,26 @@ from .hostnames import (
     CANONICAL_ROSHI_HOSTNAMES,
     MDNSResponder,
     build_machine_prefixed_hostname,
+    build_single_label_mdns_hostname,
     collect_hostname_routes,
     get_hosts_sync_status,
     get_machine_mdns_hostnames,
+    get_machine_mdns_slug,
     normalize_local_hostname,
     strip_machine_hostname_prefix,
     sync_hosts_file,
 )
 from .installer import run_ecosystem_install
-from .tls import build_client_ssl_context, build_ssl_context, ensure_roshi_tls_certs, get_ca_trust_status, install_ca_trust
+from .tls import (
+    build_client_ssl_context,
+    build_ios_mobileconfig,
+    build_ssl_context,
+    ensure_roshi_tls_certs,
+    get_ca_cert_fingerprint_sha256,
+    get_ca_trust_status,
+    install_ca_trust,
+    render_trust_bootstrap_html,
+)
 from .keisaku import (
     find_app_mode_browser,
     get_roshi_speech_status,
@@ -127,16 +138,16 @@ class DaemonCore:
             hn = (r.get("hostname") or "").strip().lower()
             if hn.endswith(".local"):
                 names.add(hn)
-                prefixed = build_machine_prefixed_hostname(hn)
-                if prefixed:
-                    names.add(prefixed)
+                for cand in (build_single_label_mdns_hostname(hn), build_machine_prefixed_hostname(hn)):
+                    if cand:
+                        names.add(cand)
         for hn in CANONICAL_ROSHI_HOSTNAMES.values():
             low = hn.strip().lower()
             if low.endswith(".local"):
                 names.add(low)
-                prefixed = build_machine_prefixed_hostname(low)
-                if prefixed:
-                    names.add(prefixed)
+                for cand in (build_single_label_mdns_hostname(low), build_machine_prefixed_hostname(low)):
+                    if cand:
+                        names.add(cand)
         _primary, machine_aliases = get_machine_mdns_hostnames()
         names.update(machine_aliases)
         return names
@@ -153,9 +164,9 @@ class DaemonCore:
             hn = (r.get("hostname") or "").strip().lower()
             if hn.endswith(".local") and r.get("expected_exposure") in ("intranet", "exposed_internet"):
                 names.add(hn)
-                prefixed = build_machine_prefixed_hostname(hn)
-                if prefixed:
-                    names.add(prefixed)
+                for cand in (build_single_label_mdns_hostname(hn), build_machine_prefixed_hostname(hn)):
+                    if cand:
+                        names.add(cand)
         # Always advertise this machine's `<machine-name>.local` mDNS name to LAN devices
         _primary, machine_aliases = get_machine_mdns_hostnames()
         names.update(machine_aliases)
@@ -166,7 +177,7 @@ class DaemonCore:
         mode = self.cfg.hosting_mode if self.cfg.hosting_mode in ("local_only", "intranet") else "local_only"
         lan_ips = get_lan_ipv4_addresses()
         primary_lan_ip = lan_ips[0] if lan_ips else None
-        machine_mdns = build_machine_prefixed_hostname(CANONICAL_HOSTNAME)
+        machine_mdns = build_single_label_mdns_hostname(CANONICAL_HOSTNAME)
         mdns_url = (
             f"http://{machine_mdns}/"
             if (machine_mdns and self.port_80_active)
@@ -296,11 +307,13 @@ class DaemonCore:
         for r in routes:
             if r.get("hostname"):
                 _add(r["hostname"])
+                _add(build_single_label_mdns_hostname(r["hostname"]))
                 _add(build_machine_prefixed_hostname(r["hostname"]))
             if r.get("localhost_alias"):
                 _add(r["localhost_alias"])
         for hn in CANONICAL_ROSHI_HOSTNAMES.values():
             _add(hn)
+            _add(build_single_label_mdns_hostname(hn))
             _add(build_machine_prefixed_hostname(hn))
         primary_m, _ = get_machine_mdns_hostnames()
         if primary_m:
@@ -824,10 +837,12 @@ def build_http_server(
             return "local_only"
 
         def _maybe_proxy_by_hostname(self, method: str) -> bool:
-            """If Host header matches a registered `roshi.<service>.local` / `<machine>.roshi.<service>.local` / `.localhost` route, reverse-proxy to that server."""
+            """If Host header matches a registered `roshi.<service>.local` / `<machine>-roshi-<service>.local` / `<machine>.roshi.<service>.local` route, reverse-proxy to that server."""
             raw_host_hdr = (self.headers.get("Host") or "").strip().lower().split(":", 1)[0]
             host_hdr = strip_machine_hostname_prefix(raw_host_hdr) or raw_host_hdr
-            if not host_hdr or host_hdr in ("127.0.0.1", "localhost", "::1", "roshi.servers.local", "roshi.servers.localhost"):
+            primary_machine_mdns, machine_aliases = get_machine_mdns_hostnames()
+            self_hosts = {"127.0.0.1", "localhost", "::1", "roshi.servers.local", "roshi.servers.localhost"} | set(machine_aliases)
+            if not host_hdr or host_hdr in self_hosts or raw_host_hdr in self_hosts:
                 return False
             routes = collect_hostname_routes(core.db, daemon_port=core.cfg.daemon_port, self_exposure=core.cfg.hosting_mode)
             target = next(
@@ -841,6 +856,20 @@ def build_http_server(
                 None,
             )
             if not target:
+                # Never silently fall through unknown `.local` / `.localhost` hostnames (e.g. wrong machine prefix) to Server Manager's own UI!
+                if raw_host_hdr.endswith((".local", ".localhost")):
+                    slug = get_machine_mdns_slug()
+                    msg = (
+                        f"Unknown Roshi local hostname '{raw_host_hdr}' on this machine "
+                        f"(machine prefix here is '{slug}', e.g. '{slug}-roshi-env.local')."
+                    )
+                    if method == "HEAD":
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    else:
+                        self._send_json({"error": msg, "host": raw_host_hdr, "machine_slug": slug}, status=404)
+                    return True
                 return False
 
             # Enforce Local Only / Intranet (LAN) exposure policy for non-loopback clients
@@ -1162,11 +1191,58 @@ def build_http_server(
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _maybe_serve_trust_bootstrap(self, path: str) -> bool:
+            """Serve public Root CA certificate bootstrap endpoints (`/trust`, `.crt`, `.mobileconfig`) to loopback & private LAN."""
+            if path not in ("/trust", "/trust/", "/trust/roshi-local-ca.crt", "/trust/roshi-local-ca.mobileconfig"):
+                return False
+            client_ip = self._client_ip()
+            if not is_loopback_ip(client_ip):
+                if not is_private_lan_ip(client_ip):
+                    self._send_json({"error": "Local CA certificate download is restricted to loopback and private LAN."}, status=403)
+                    return True
+                any_intranet = core.cfg.hosting_mode == "intranet" or any(
+                    s.get("expected_exposure") in ("intranet", "exposed_internet") for s in core.db.list_servers()
+                )
+                if not any_intranet:
+                    self._send_json({"error": "No Roshi service is currently enabled for Intranet (LAN) access."}, status=403)
+                    return True
+            info = ensure_roshi_tls_certs(core.cfg, core._get_all_tls_hostnames())
+            ca_path = Path(info["ca_cert_path"])
+            if not ca_path.is_file():
+                self._send_json({"error": "Roshi Local CA certificate is not generated yet."}, status=404)
+                return True
+            if path == "/trust/roshi-local-ca.crt":
+                self._send_bytes(
+                    ca_path.read_bytes(),
+                    "application/x-x509-ca-cert",
+                    extra_headers={"Content-Disposition": 'attachment; filename="roshi-local-ca.crt"'},
+                )
+                return True
+            if path == "/trust/roshi-local-ca.mobileconfig":
+                prof = build_ios_mobileconfig(ca_path, machine_name=platform.node())
+                self._send_bytes(
+                    prof,
+                    "application/x-apple-aspen-config",
+                    extra_headers={"Content-Disposition": 'attachment; filename="roshi-local-ca.mobileconfig"'},
+                )
+                return True
+            fp = get_ca_cert_fingerprint_sha256(ca_path)
+            lan_ip = get_primary_lan_ipv4() or ""
+            html_bytes = render_trust_bootstrap_html(
+                fingerprint_sha256=fp,
+                machine_name=platform.node(),
+                lan_ip=lan_ip,
+            )
+            self._send_bytes(html_bytes, "text/html; charset=utf-8")
+            return True
+
         def do_GET(self) -> None:  # noqa: N802
-            if self._maybe_proxy_by_hostname("GET"):
-                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if self._maybe_serve_trust_bootstrap(path):
+                return
+            if self._maybe_proxy_by_hostname("GET"):
+                return
             qs = urllib.parse.parse_qs(parsed.query)
 
             if path == "/" or path == "/index.html":
@@ -1973,6 +2049,15 @@ def build_http_server(
                 return
             super().handle_error(request, client_address)
 
+    if bind_port not in (0, 80, 443):
+        from .lan_share import bind_http_server_with_fallback
+
+        srv, actual_port, fell_back = bind_http_server_with_fallback(
+            ReusableThreadingHTTPServer, bind_host, bind_port, Handler
+        )
+        if fell_back and actual_port > 0:
+            core.cfg.daemon_port = actual_port
+        return srv
     return ReusableThreadingHTTPServer((bind_host, bind_port), Handler)
 
 

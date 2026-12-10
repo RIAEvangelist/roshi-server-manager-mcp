@@ -401,6 +401,26 @@ def get_machine_mdns_hostnames() -> tuple[str, set[str]]:
     return primary, aliases
 
 
+def build_single_label_mdns_hostname(canonical_hostname: str, machine_slug: str | None = None) -> str:
+    """Build single-label RFC 6762 mDNS hostname, e.g. `codex-prime-roshi-env.local`.
+
+    Single-label `.local` names resolve natively via mDNS on Windows 10/11 (dnscache),
+    iOS, macOS, Android 12+, and Linux Avahi with zero `hosts` file edits.
+    """
+    hn = (canonical_hostname or "").strip().lower().rstrip(".")
+    slug = (machine_slug or get_machine_mdns_slug()).strip().lower().strip("-")
+    if not hn:
+        return f"{slug}.local" if slug else ""
+    base = hn[:-6] if hn.endswith(".local") else hn
+    base_slug = re.sub(r"[^a-z0-9-]+", "-", base).strip("-")
+    if slug and base_slug and not base_slug.startswith(f"{slug}-"):
+        label = f"{slug}-{base_slug}"
+    else:
+        label = base_slug or slug
+    label = label[:63].strip("-")
+    return f"{label}.local" if label else ""
+
+
 def build_machine_prefixed_hostname(canonical_hostname: str, machine_slug: str | None = None) -> str:
     """Prefix a canonical `.local` hostname with the machine slug, e.g. `codex-prime.roshi.env.local`."""
     hn = (canonical_hostname or "").strip().lower().rstrip(".")
@@ -413,14 +433,22 @@ def build_machine_prefixed_hostname(canonical_hostname: str, machine_slug: str |
 
 
 def strip_machine_hostname_prefix(host: str) -> str:
-    """Strip this machine's `<machine-slug>.` (or raw `<hostname>.`) prefix from an incoming Host header."""
+    """Normalize `<machine>-roshi-<svc>.local` or `<machine>.roshi.<svc>.local` back to `roshi.<svc>.local`."""
     h = (host or "").strip().lower().split(":", 1)[0].rstrip(".")
     if not h:
         return ""
     slug = get_machine_mdns_slug()
     raw_low = (socket.gethostname() or "").strip().split(".", 1)[0].lower().strip(".")
     for pref in (slug, raw_low):
-        if pref and h.startswith(f"{pref}.") and len(h) > len(pref) + 1:
+        if not pref:
+            continue
+        # 1. Single-label mDNS form: `<machine>-roshi-<svc>.local` -> `roshi.<svc>.local`
+        if h.startswith(f"{pref}-roshi-") and h.endswith(".local"):
+            svc = h[len(f"{pref}-roshi-") : -len(".local")].strip("-")
+            if svc:
+                return f"roshi.{svc}.local"
+        # 2. Multi-label dotted form: `<machine>.roshi.<svc>.local` -> `roshi.<svc>.local`
+        if h.startswith(f"{pref}.") and len(h) > len(pref) + 1:
             candidate = h[len(pref) + 1 :]
             if "." in candidate:
                 return candidate

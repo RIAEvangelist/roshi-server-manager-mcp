@@ -381,10 +381,16 @@ def _parse_dns_questions(packet: bytes) -> list[tuple[str, int, int]]:
     return questions
 
 
+def get_machine_mdns_slug() -> str:
+    """Return clean RFC 1123/6762 lowercase machine prefix slug, e.g. `codex-prime`."""
+    raw = (socket.gethostname() or "").strip().split(".", 1)[0]
+    return re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")
+
+
 def get_machine_mdns_hostnames() -> tuple[str, set[str]]:
     """Return `(primary_mdns, aliases)` for this host's machine name, e.g. `('codex-prime.local', {'codex-prime.local', 'codex_prime.local'})`."""
     raw = (socket.gethostname() or "").strip().split(".", 1)[0]
-    slug = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")
+    slug = get_machine_mdns_slug()
     primary = f"{slug}.local" if slug else ""
     aliases: set[str] = set()
     if primary:
@@ -393,6 +399,32 @@ def get_machine_mdns_hostnames() -> tuple[str, set[str]]:
     if raw_low:
         aliases.add(f"{raw_low}.local")
     return primary, aliases
+
+
+def build_machine_prefixed_hostname(canonical_hostname: str, machine_slug: str | None = None) -> str:
+    """Prefix a canonical `.local` hostname with the machine slug, e.g. `codex-prime.roshi.env.local`."""
+    hn = (canonical_hostname or "").strip().lower().rstrip(".")
+    slug = (machine_slug or get_machine_mdns_slug()).strip().lower().strip(".")
+    if not hn:
+        return f"{slug}.local" if slug else ""
+    if not slug or hn.startswith(f"{slug}."):
+        return hn
+    return f"{slug}.{hn}"
+
+
+def strip_machine_hostname_prefix(host: str) -> str:
+    """Strip this machine's `<machine-slug>.` (or raw `<hostname>.`) prefix from an incoming Host header."""
+    h = (host or "").strip().lower().split(":", 1)[0].rstrip(".")
+    if not h:
+        return ""
+    slug = get_machine_mdns_slug()
+    raw_low = (socket.gethostname() or "").strip().split(".", 1)[0].lower().strip(".")
+    for pref in (slug, raw_low):
+        if pref and h.startswith(f"{pref}.") and len(h) > len(pref) + 1:
+            candidate = h[len(pref) + 1 :]
+            if "." in candidate:
+                return candidate
+    return h
 
 
 def build_mdns_a_response(

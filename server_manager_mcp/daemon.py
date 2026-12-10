@@ -45,11 +45,14 @@ from .desktop_app import (
     open_dashboard_window,
 )
 from .hostnames import (
+    CANONICAL_ROSHI_HOSTNAMES,
     MDNSResponder,
+    build_machine_prefixed_hostname,
     collect_hostname_routes,
     get_hosts_sync_status,
     get_machine_mdns_hostnames,
     normalize_local_hostname,
+    strip_machine_hostname_prefix,
     sync_hosts_file,
 )
 from .installer import run_ecosystem_install
@@ -119,7 +122,21 @@ class DaemonCore:
             port_80_active=self.port_80_active,
             self_exposure=self.cfg.hosting_mode,
         )
-        names = {r["hostname"].lower() for r in routes if r.get("hostname", "").endswith(".local")}
+        names: set[str] = set()
+        for r in routes:
+            hn = (r.get("hostname") or "").strip().lower()
+            if hn.endswith(".local"):
+                names.add(hn)
+                prefixed = build_machine_prefixed_hostname(hn)
+                if prefixed:
+                    names.add(prefixed)
+        for hn in CANONICAL_ROSHI_HOSTNAMES.values():
+            low = hn.strip().lower()
+            if low.endswith(".local"):
+                names.add(low)
+                prefixed = build_machine_prefixed_hostname(low)
+                if prefixed:
+                    names.add(prefixed)
         _primary, machine_aliases = get_machine_mdns_hostnames()
         names.update(machine_aliases)
         return names
@@ -131,12 +148,14 @@ class DaemonCore:
             port_80_active=self.port_80_active,
             self_exposure=self.cfg.hosting_mode,
         )
-        names = {
-            r["hostname"].lower()
-            for r in routes
-            if r.get("hostname", "").endswith(".local")
-            and r.get("expected_exposure") in ("intranet", "exposed_internet")
-        }
+        names: set[str] = set()
+        for r in routes:
+            hn = (r.get("hostname") or "").strip().lower()
+            if hn.endswith(".local") and r.get("expected_exposure") in ("intranet", "exposed_internet"):
+                names.add(hn)
+                prefixed = build_machine_prefixed_hostname(hn)
+                if prefixed:
+                    names.add(prefixed)
         # Always advertise this machine's `<machine-name>.local` mDNS name to LAN devices
         _primary, machine_aliases = get_machine_mdns_hostnames()
         names.update(machine_aliases)
@@ -147,8 +166,12 @@ class DaemonCore:
         mode = self.cfg.hosting_mode if self.cfg.hosting_mode in ("local_only", "intranet") else "local_only"
         lan_ips = get_lan_ipv4_addresses()
         primary_lan_ip = lan_ips[0] if lan_ips else None
-        machine_mdns, _ = get_machine_mdns_hostnames()
-        mdns_url = f"http://{machine_mdns}:{self.cfg.daemon_port}/" if machine_mdns else ""
+        machine_mdns = build_machine_prefixed_hostname(CANONICAL_HOSTNAME)
+        mdns_url = (
+            f"http://{machine_mdns}/"
+            if (machine_mdns and self.port_80_active)
+            else (f"http://{machine_mdns}:{self.cfg.daemon_port}/" if machine_mdns else "")
+        )
         intranet_urls: list[str] = []
         if mode == "intranet":
             if mdns_url:
@@ -262,11 +285,26 @@ class DaemonCore:
     def _get_all_tls_hostnames(self) -> list[str]:
         routes = collect_hostname_routes(self.db, daemon_port=self.cfg.daemon_port, port_80_active=self.port_80_active)
         out: list[str] = []
+        seen: set[str] = set()
+
+        def _add(h: str) -> None:
+            v = (h or "").strip().lower()
+            if v and v not in seen:
+                seen.add(v)
+                out.append(v)
+
         for r in routes:
             if r.get("hostname"):
-                out.append(r["hostname"])
+                _add(r["hostname"])
+                _add(build_machine_prefixed_hostname(r["hostname"]))
             if r.get("localhost_alias"):
-                out.append(r["localhost_alias"])
+                _add(r["localhost_alias"])
+        for hn in CANONICAL_ROSHI_HOSTNAMES.values():
+            _add(hn)
+            _add(build_machine_prefixed_hostname(hn))
+        primary_m, _ = get_machine_mdns_hostnames()
+        if primary_m:
+            _add(primary_m)
         return out
 
     def run_cycle(self, force_refresh_network: bool = False, emit_popups: bool = True) -> dict[str, Any]:
@@ -786,13 +824,20 @@ def build_http_server(
             return "local_only"
 
         def _maybe_proxy_by_hostname(self, method: str) -> bool:
-            """If Host header matches a registered `roshi.<service>.local` / `.localhost` route, reverse-proxy to that server."""
-            host_hdr = (self.headers.get("Host") or "").strip().lower().split(":", 1)[0]
+            """If Host header matches a registered `roshi.<service>.local` / `<machine>.roshi.<service>.local` / `.localhost` route, reverse-proxy to that server."""
+            raw_host_hdr = (self.headers.get("Host") or "").strip().lower().split(":", 1)[0]
+            host_hdr = strip_machine_hostname_prefix(raw_host_hdr) or raw_host_hdr
             if not host_hdr or host_hdr in ("127.0.0.1", "localhost", "::1", "roshi.servers.local", "roshi.servers.localhost"):
                 return False
             routes = collect_hostname_routes(core.db, daemon_port=core.cfg.daemon_port, self_exposure=core.cfg.hosting_mode)
             target = next(
-                (r for r in routes if not r.get("builtin") and r.get("port") and host_hdr in (r["hostname"], r["localhost_alias"])),
+                (
+                    r
+                    for r in routes
+                    if not r.get("builtin")
+                    and r.get("port")
+                    and host_hdr in (r["hostname"], r["localhost_alias"])
+                ),
                 None,
             )
             if not target:

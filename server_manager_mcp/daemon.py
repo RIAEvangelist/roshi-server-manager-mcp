@@ -712,8 +712,9 @@ def build_http_server(
             )
             if not must_auth:
                 return True
-            hdr = self.headers.get("Authorization", "")
-            if active_token and hdr == f"Bearer {active_token}":
+            from .lan_share import verify_bearer_or_cookie
+
+            if active_token and verify_bearer_or_cookie(self.headers, active_token):
                 return True
             if head_only:
                 self.send_response(401)
@@ -734,17 +735,20 @@ def build_http_server(
             except Exception:
                 return {}
 
-        def _send_bytes(self, data: bytes, content_type: str, status: int = 200) -> None:
+        def _send_bytes(self, data: bytes, content_type: str, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
 
-        def _send_json(self, obj: Any, status: int = 200) -> None:
+        def _send_json(self, obj: Any, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
             data = json.dumps(obj, default=str).encode("utf-8")
-            self._send_bytes(data, "application/json; charset=utf-8", status=status)
+            self._send_bytes(data, "application/json; charset=utf-8", status=status, extra_headers=extra_headers)
 
         def _resolve_target_exposure(self, target: dict[str, Any]) -> str:
             """Look up the authoritative expected_exposure for a proxied route from SQLite DB (default 'local_only')."""
@@ -1101,7 +1105,23 @@ def build_http_server(
             qs = urllib.parse.parse_qs(parsed.query)
 
             if path == "/" or path == "/index.html":
-                self._send_bytes(DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                if not self._enforce_self_lan_policy(head_only=False):
+                    return
+                client_ip = self._client_ip()
+                if not is_loopback_ip(client_ip):
+                    from .lan_share import render_lan_signin_gate_html, verify_bearer_or_cookie
+
+                    active_token = core.cfg.daemon_token or token
+                    if active_token and not verify_bearer_or_cookie(self.headers, active_token):
+                        self._send_bytes(
+                            render_lan_signin_gate_html("Roshi's Server Manager", canonical_hostname=CANONICAL_HOSTNAME),
+                            "text/html; charset=utf-8",
+                        )
+                        return
+                from .lan_share import LAN_SHARE_WIDGET_SCRIPT
+
+                html_out = DASHBOARD_HTML.replace("</body>", LAN_SHARE_WIDGET_SCRIPT + "\n</body>", 1) if "roshi-lan-qr-widget" not in DASHBOARD_HTML else DASHBOARD_HTML
+                self._send_bytes(html_out.encode("utf-8"), "text/html; charset=utf-8")
                 return
 
             if path.startswith("/keisaku/"):
@@ -1174,6 +1194,26 @@ def build_http_server(
 
             if path == "/api/v1/hosting":
                 self._send_json(core.get_hosting_status())
+                return
+
+            if path == "/api/v1/hosting/share":
+                if not is_loopback_request(self._client_ip(), self.headers):
+                    self._send_json({"error": "LAN QR/share links are restricted to the host machine."}, status=403)
+                    return
+                from .lan_share import build_lan_share_payload
+
+                hinfo = core.get_hosting_status()
+                active_token = core.cfg.daemon_token or token
+                self._send_json(
+                    build_lan_share_payload(
+                        service_name="Roshi's Server Manager",
+                        local_hostname=CANONICAL_HOSTNAME,
+                        port=int(core.cfg.daemon_port),
+                        lan_ips=list(hinfo.get("lan_ips") or []),
+                        bearer_token=active_token,
+                        intranet_enabled=bool(hinfo.get("intranet_enabled")),
+                    )
+                )
                 return
 
             if path == "/api/v1/app/status":
@@ -1371,10 +1411,33 @@ def build_http_server(
         def do_POST(self) -> None:  # noqa: N802
             if self._maybe_proxy_by_hostname("POST"):
                 return
-            if not self._check_auth():
-                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+
+            if path == "/api/v1/hosting/session":
+                import hmac as _hmac
+                from .lan_share import build_session_set_cookie_header
+
+                if not self._enforce_self_lan_policy(head_only=False):
+                    return
+                body = self._read_json()
+                active_token = (core.cfg.daemon_token or token or "").strip()
+                auth_hdr = self.headers.get("Authorization", "")
+                provided = str(body.get("token") or "").strip()
+                if not provided and auth_hdr.lower().startswith("bearer "):
+                    provided = auth_hdr[7:].strip()
+                if not active_token or not provided or not _hmac.compare_digest(provided, active_token):
+                    self._send_json({"error": "Invalid Intranet access token."}, status=401)
+                    return
+                is_https = (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+                self._send_json(
+                    {"status": "ok", "paired": True},
+                    extra_headers={"Set-Cookie": build_session_set_cookie_header(active_token, secure=is_https)},
+                )
+                return
+
+            if not self._check_auth():
+                return
             body = self._read_json()
 
             try:
@@ -1802,10 +1865,18 @@ def build_http_server(
         def do_DELETE(self) -> None:  # noqa: N802
             if self._maybe_proxy_by_hostname("DELETE"):
                 return
-            if not self._check_auth():
-                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if path == "/api/v1/hosting/session":
+                from .lan_share import build_clear_session_cookie_header
+
+                self._send_json(
+                    {"status": "signed_out"},
+                    extra_headers={"Set-Cookie": build_clear_session_cookie_header()},
+                )
+                return
+            if not self._check_auth():
+                return
             try:
                 if path.startswith("/api/v1/servers/"):
                     sid = urllib.parse.unquote(path.split("/")[4])

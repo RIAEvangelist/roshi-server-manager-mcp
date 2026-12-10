@@ -570,6 +570,7 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="header-actions">
       <span id="hosting-mode-pill" class="pill local" title="Server Manager hosting mode">LOCAL ONLY</span>
       <span id="os-notif-pill" class="pill muted" title="OS Notification / Do Not Disturb status">OS Alerts: checking...</span>
+      <button type="button" class="ok sm" id="btn-toggle-keisaku" title="Click to turn Roshi's Watch (Keisaku) security alerts on or off — server management keeps working normally">警策 Keisaku: ON</button>
       <button type="button" class="primary" id="btn-open-register">+ Register Server</button>
       <button type="button" id="btn-rescan">Scan Ports Now</button>
       <button type="button" class="gold" id="btn-test-keisaku" title="Trigger a safe simulated Keisaku standalone warning + OS toast">Test Keisaku Alert</button>
@@ -587,7 +588,8 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       <span id="threat-banner-msg">Active security alert detected!</span>
     </div>
     <div class="toolbar">
-      <button type="button" class="gold sm" id="btn-banner-inspect">Inspect & Judge with Keisaku</button>
+      <button type="button" class="gold sm" id="btn-banner-inspect">Inspect &amp; Judge with Keisaku</button>
+      <button type="button" class="sm" id="btn-banner-disable-keisaku" title="Turn off Keisaku security alerts completely">Turn Off Keisaku</button>
     </div>
   </div>
 
@@ -639,7 +641,7 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="kpi">
             <div class="kpi-label">Open Keisaku Alerts</div>
             <div class="kpi-val" style="color:var(--gold)" id="kpi-alerts">0</div>
-            <div class="kpi-sub">Threats awaiting judgment</div>
+            <div class="kpi-sub" id="kpi-alerts-sub">Threats awaiting judgment</div>
           </div>
         </div>
 
@@ -831,11 +833,22 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="panel-inner">
         <div class="card">
           <div class="card-header">
-            <h2>Roshi's Watch — Active Threat & Anomaly Alerts</h2>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <h2>Roshi's Watch — Active Threat &amp; Anomaly Alerts</h2>
+              <span id="keisaku-status-pill" class="pill local">ON</span>
+            </div>
             <div class="toolbar">
+              <button type="button" class="sm" id="btn-toggle-keisaku-2">Turn Off Keisaku</button>
               <button type="button" class="gold sm" id="btn-test-keisaku-2">Test Keisaku Popup</button>
               <button type="button" class="sm" id="btn-refresh-intel">Refresh C2 Threat Intel (Abuse.ch)</button>
             </div>
+          </div>
+          <div id="keisaku-off-banner" style="display:none;background:rgba(148,163,184,0.1);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div style="font-size:13px;color:var(--text);">
+              <strong>Roshi's Watch (Keisaku) is turned off.</strong>
+              <span class="muted">Server &amp; port management, local HTTPS (<span class="mono">roshi.*.local</span>), and traffic stats continue working normally with zero security alerts or popups.</span>
+            </div>
+            <button type="button" class="ok sm" id="btn-keisaku-resume">Turn Keisaku Back On</button>
           </div>
           <p class="muted" style="margin:0 0 12px;font-size:13px;">
             Continuously watches for periodic C2 beaconing, reverse shells &amp; LOLBin external sockets, known C2/miner ports &amp; IP IOCs, temp-directory binaries, unauthorized newly exposed listeners, and scan/exfiltration fan-out bursts.
@@ -872,6 +885,10 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
               <div><strong>Roshi Speech MCP:</strong> <span id="set-speech-status" class="muted">Checking...</span></div>
             </div>
             <form id="settings-form" style="display:grid;gap:10px;">
+              <div style="background:rgba(212,168,83,0.08);border:1px solid rgba(212,168,83,0.38);border-radius:10px;padding:10px 12px;display:grid;gap:4px;">
+                <label style="font-weight:700;color:var(--gold);"><input type="checkbox" id="set-keisaku-enabled" /> Enable Roshi's Watch (Keisaku) security monitoring &amp; alerts</label>
+                <span class="muted" style="font-size:12px;padding-left:22px;">Uncheck this for a calm, alerts-free experience — server management, port discovery, and local HTTPS (<span class="mono">roshi.*.local</span>) keep working normally.</span>
+              </div>
               <label><input type="checkbox" id="set-popup" /> Launch blatant desktop Keisaku warning + OS Toast (works even when dashboard tab is closed)</label>
               <div class="field">
                 <label for="set-popup-mode">Desktop Warning Window Style</label>
@@ -1108,8 +1125,11 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
         <input type="checkbox" id="dlg-kei-fw" /> Also block offender via OS Firewall on Strike (Windows / macOS / Linux)
       </label>
     </div>
-    <div class="dlg-foot" style="justify-content:space-between;">
-      <button type="button" class="danger" id="btn-kei-strike">STRIKE WITH KEISAKU (Kill + Forensics)</button>
+    <div class="dlg-foot" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
+      <div class="toolbar">
+        <button type="button" class="danger" id="btn-kei-strike">STRIKE WITH KEISAKU (Kill + Forensics)</button>
+        <button type="button" class="sm" id="btn-kei-disable-all" title="Turn off Keisaku security alerts completely">Turn Off Keisaku</button>
+      </div>
       <div class="toolbar">
         <button type="button" id="btn-kei-pass" autofocus>Let It Pass (Snooze)</button>
         <button type="button" class="ok" id="btn-kei-trust">Not a Threat (Allowlist)</button>
@@ -1301,13 +1321,15 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       const traffic = d.traffic || {};
       const alerts = d.alerts || [];
       const openAlerts = alerts.filter((a) => a.status === 'open');
+      const cfg = d.config || {};
+      const keisakuOn = cfg.keisaku_enabled !== false;
 
       $('host-subtitle').textContent = `${d.host || 'localhost'} · ${d.os || ''} · Firewall: ${(scan.firewall && scan.firewall.backend) || 'n/a'} · Updated ${fmtTime(scan.scanned_at)}`;
       $('badge-servers').textContent = servers.length;
       $('badge-ports').textContent = counts.total || 0;
       $('badge-traffic').textContent = traffic.total_connections || 0;
-      $('badge-alerts').textContent = openAlerts.length;
-      $('badge-alerts').classList.toggle('alert', openAlerts.length > 0);
+      $('badge-alerts').textContent = keisakuOn ? openAlerts.length : 'OFF';
+      $('badge-alerts').classList.toggle('alert', keisakuOn && openAlerts.length > 0);
 
       $('kpi-reg').textContent = servers.length;
       const runningCount = servers.filter((s) => s.status === 'running' || s.status === 'running_external').length;
@@ -1315,11 +1337,32 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       $('kpi-local').textContent = counts.local_only || 0;
       $('kpi-intranet').textContent = counts.intranet || 0;
       $('kpi-internet').textContent = counts.exposed_internet || 0;
-      $('kpi-alerts').textContent = openAlerts.length;
+      $('kpi-alerts').textContent = keisakuOn ? openAlerts.length : 'OFF';
+      $('kpi-alerts').style.color = keisakuOn ? 'var(--gold)' : 'var(--muted)';
+      $('kpi-alerts-sub').textContent = keisakuOn ? 'Threats awaiting judgment' : 'Security watch turned off';
 
-      // Threat banner (standalone desktop popup + OS Toast + Speech are always triggered natively by the MCP/daemon)
+      // Header & Security tab 1-click Keisaku toggle buttons
+      const hdrKeiBtn = $('btn-toggle-keisaku');
+      hdrKeiBtn.textContent = keisakuOn ? '警策 Keisaku: ON' : 'Keisaku: OFF';
+      hdrKeiBtn.className = keisakuOn ? 'ok sm' : 'sm';
+      hdrKeiBtn.title = keisakuOn
+        ? 'Roshi Watch (Keisaku) is ON — click to turn off security alerts & popups'
+        : 'Roshi Watch (Keisaku) is OFF — click to turn security monitoring back on';
+
+      const secKeiBtn = $('btn-toggle-keisaku-2');
+      secKeiBtn.textContent = keisakuOn ? 'Turn Off Keisaku' : 'Turn On Keisaku';
+      secKeiBtn.className = keisakuOn ? 'sm' : 'ok sm';
+
+      const keiPill = $('keisaku-status-pill');
+      keiPill.className = keisakuOn ? 'pill local' : 'pill muted';
+      keiPill.textContent = keisakuOn ? 'ON' : 'OFF';
+
+      $('keisaku-off-banner').style.display = keisakuOn ? 'none' : 'flex';
+      $('btn-test-keisaku').style.display = keisakuOn ? '' : 'none';
+
+      // Threat banner (hidden when Keisaku is turned off)
       const banner = $('threat-banner');
-      if (openAlerts.length > 0) {
+      if (keisakuOn && openAlerts.length > 0) {
         banner.classList.add('visible');
         $('threat-banner-msg').textContent = `${openAlerts.length} threat alert(s) awaiting judgment — latest: "${openAlerts[0].title}"`;
       } else {
@@ -1723,6 +1766,7 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       }).join('');
 
       if (!document.activeElement || !document.activeElement.closest('#settings-form')) {
+        $('set-keisaku-enabled').checked = cfg.keisaku_enabled !== false;
         $('set-popup').checked = !!cfg.popup_alerts_enabled;
         $('set-popup-mode').value = cfg.popup_mode || 'standalone_browser';
         $('set-speech').checked = !!cfg.speech_alerts_enabled;
@@ -2011,6 +2055,29 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
     $('btn-kei-pass').addEventListener('click', () => submitKeiModal('pass'));
     $('btn-kei-trust').addEventListener('click', () => submitKeiModal('not_a_threat'));
 
+    const setKeisakuEnabled = async (enabled, askConfirm = false) => {
+      if (askConfirm && !enabled) {
+        if (!confirm("Turn off Roshi's Watch (Keisaku) security monitoring & alerts?\\n\\nServer & port management will keep working normally, and you can turn Keisaku back on anytime.")) return;
+      }
+      try {
+        await api('/api/v1/keisaku/toggle', {
+          method: 'POST',
+          body: JSON.stringify({ enabled: !!enabled }),
+        });
+        if (!enabled && $('dlg-keisaku').open) $('dlg-keisaku').close();
+        await refreshNow();
+      } catch (e) { alert(e.message); }
+    };
+    const toggleKeisaku = () => {
+      const cur = (state.data?.config?.keisaku_enabled) !== false;
+      setKeisakuEnabled(!cur, cur);
+    };
+    $('btn-toggle-keisaku').addEventListener('click', toggleKeisaku);
+    $('btn-toggle-keisaku-2').addEventListener('click', toggleKeisaku);
+    $('btn-keisaku-resume').addEventListener('click', () => setKeisakuEnabled(true, false));
+    $('btn-banner-disable-keisaku').addEventListener('click', () => setKeisakuEnabled(false, true));
+    $('btn-kei-disable-all').addEventListener('click', () => setKeisakuEnabled(false, true));
+
     const triggerTest = async () => {
       // Triggers the exact same native MCP/daemon alert pipeline as a real system threat (no browser-only fake modal)
       await api('/api/v1/alerts/test', { method: 'POST', body: '{}' });
@@ -2037,6 +2104,7 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       await api('/api/v1/settings', {
         method: 'POST',
         body: JSON.stringify({
+          keisaku_enabled: $('set-keisaku-enabled').checked,
           popup_alerts_enabled: $('set-popup').checked,
           popup_mode: $('set-popup-mode').value,
           speech_alerts_enabled: $('set-speech').checked,

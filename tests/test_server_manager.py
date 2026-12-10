@@ -526,13 +526,13 @@ def test_trusted_os_av_vpn_and_runtime_auto_allow() -> None:
         r"C:\Users\Public\MpDefenderCoreService.exe", "MpDefenderCoreService.exe"
     )
     assert not is_trusted_os_or_vendor_binary(
-        r"C:\Users\codex\AppData\Local\Temp\node.exe", "node.exe"
+        r"C:\Users\example\AppData\Local\Temp\node.exe", "node.exe"
     )
     assert not is_trusted_os_or_vendor_binary(
         r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe"
     )
     assert not is_trusted_os_or_vendor_binary(
-        r"C:\Users\codex\Downloads\mystery_stealer.exe", "mystery_stealer.exe"
+        r"C:\Users\example\Downloads\mystery_stealer.exe", "mystery_stealer.exe"
     )
 
 
@@ -592,6 +592,76 @@ def test_process_provenance_and_keisaku_html_context() -> None:
     assert r"C:\demo\site" in html
     assert "Related Files" in html
     assert r"C:\demo\app.log" in html
+
+
+def test_browser_profile_discovery_resolution_and_launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from server_manager_mcp.browser_profiles import (
+        discover_browser_profiles,
+        launch_browser_with_profile,
+        remove_account_profile_mapping,
+        resolve_profile_for_account,
+        save_account_profile_mapping,
+    )
+
+    monkeypatch.setenv("TWIN_ROSHI_HOME", str(tmp_path / "twin_home"))
+    fake_ud = tmp_path / "ChromeUserData"
+    fake_ud.mkdir(parents=True)
+    (fake_ud / "Local State").write_text(
+        json.dumps(
+            {
+                "profile": {
+                    "last_used": "Default",
+                    "last_active_profiles": ["Default", "Profile 2"],
+                    "info_cache": {
+                        "Default": {"name": "Personal", "user_name": "jane@example.com", "gaia_name": "Jane Doe"},
+                        "Profile 1": {"name": "Work", "user_name": "jane@acme.example", "gaia_name": "Jane Work"},
+                        "Profile 2": {"name": "Legal", "user_name": "counsel@firm.example", "gaia_name": "Counsel"},
+                        "Guest Profile": {"name": "Guest", "user_name": ""},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    profs = discover_browser_profiles("chrome", user_data_dir=fake_ud)
+    assert [p["profile_directory"] for p in profs] == ["Default", "Profile 1", "Profile 2"]
+
+    # Auto-resolve by email from Local State
+    r_email = resolve_profile_for_account("jane@acme.example", browser_id="chrome", user_data_dir=fake_ud)
+    assert r_email["resolved"] is True
+    assert r_email["profile_directory"] == "Profile 1"
+    assert r_email["source"] == "local_state_email"
+
+    # Saved MCP-specific mapping overrides default discovery
+    save_account_profile_mapping("primary", "Profile 2", browser_id="chrome", mcp_id="roshi-tyler-tech-mcp")
+    r_saved = resolve_profile_for_account("primary", browser_id="chrome", mcp_id="roshi-tyler-tech-mcp", user_data_dir=fake_ud)
+    assert r_saved["resolved"] is True
+    assert r_saved["profile_directory"] == "Profile 2"
+    assert r_saved["source"].startswith("saved_mapping:")
+
+    # Launching passes --profile-directory=<dir> right onto the target URL (never about:blank)
+    launched_cmds: list[list[str]] = []
+    monkeypatch.setattr("server_manager_mcp.browser_profiles.get_browser_user_data_dir", lambda _b="chrome": fake_ud)
+    monkeypatch.setattr("server_manager_mcp.browser_profiles.find_browser_executable", lambda _b="chrome": "/fake/chrome")
+    monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: launched_cmds.append(list(cmd)))
+
+    res = launch_browser_with_profile(
+        "https://chat.google.com/",
+        browser_id="chrome",
+        account_hint="jane@acme.example",
+        mcp_id="roshi-google-chat-mcp",
+    )
+    assert res["launched"] is True
+    assert res["profile_directory"] == "Profile 1"
+    assert launched_cmds == [["/fake/chrome", "--profile-directory=Profile 1", "https://chat.google.com/"]]
+
+    with pytest.raises(ValueError, match="about:blank"):
+        launch_browser_with_profile("about:blank")
+
+    rem = remove_account_profile_mapping("primary", mcp_id="roshi-tyler-tech-mcp")
+    assert rem["status"] == "removed"
+
 
 
 
@@ -971,6 +1041,205 @@ def test_self_hosting_endpoints_and_lan_403_enforcement(tmp_path: Path) -> None:
         httpd.server_close()
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_twin_bridge_hub_auth_dispatch_and_origin_guards(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import httpx
+    from server_manager_mcp.daemon import DaemonCore, build_http_server
+    from server_manager_mcp.twin_bridge import ensure_bridge_auth, get_twin_bridge_auth_path
+
+    monkeypatch.setenv("TWIN_ROSHI_HOME", str(tmp_path / "twin_home"))
+    cfg = _make_cfg(tmp_path)
+    core = DaemonCore(cfg)
+    httpd = build_http_server(core, host="127.0.0.1", port=0, allow_loopback_without_auth=True)
+    port = httpd.server_address[1]
+    auth = ensure_bridge_auth(daemon_port=port)
+    core.twin_bridge.daemon_port = port
+    core.twin_bridge.refresh_auth()
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with httpx.Client(timeout=10.0, trust_env=False) as client:
+            # Unauthorized dispatch / register MUST be rejected with 401
+            r_unauth = client.post(f"{base}/api/v1/twin-bridge/dispatch", json={"action": "ping"})
+            assert r_unauth.status_code == 401
+
+            tok = auth["token"]
+            hdrs = {"Authorization": f"Bearer {tok}", "Connection": "close"}
+
+            # Register a simulated Chrome Profile 1 session
+            r_reg = client.post(
+                f"{base}/api/v1/twin-bridge/register",
+                headers=hdrs,
+                json={
+                    "session_id": "sess-prof1",
+                    "extension_id": "abcdefghijklmnopabcdefghijklmnop",
+                    "browser": "chrome",
+                    "profile_directory": "Profile 1",
+                    "profile_email": "jane@example.com",
+                    "paused": False,
+                },
+            )
+            assert r_reg.status_code == 200
+            assert r_reg.json()["ok"] is True
+
+            # Status endpoint exposes safe session info and NEVER leaks the auth token
+            r_stat = client.get(f"{base}/api/v1/twin-bridge/status")
+            assert r_stat.status_code == 200
+            st = r_stat.json()
+            assert st["connected"] is True
+            assert st["session_count"] == 1
+            assert tok not in r_stat.text
+
+            # Simulated Native Host SSE stream receives command and posts reply asynchronously
+            received_cmds: list[dict] = []
+
+            def _sim_native_host() -> None:
+                with httpx.Client(timeout=10.0, trust_env=False) as s_client:
+                    with s_client.stream("GET", f"{base}/api/v1/twin-bridge/stream?session_id=sess-prof1", headers=hdrs) as resp:
+                        assert resp.status_code == 200
+                        for line in resp.iter_lines():
+                            if line.startswith("data: "):
+                                cmd = json.loads(line[6:])
+                                received_cmds.append(cmd)
+                                s_client.post(
+                                    f"{base}/api/v1/twin-bridge/reply",
+                                    headers=hdrs,
+                                    json={
+                                        "session_id": "sess-prof1",
+                                        "request_id": cmd["request_id"],
+                                        "ok": True,
+                                        "result": {"cookies": [{"name": "SID", "value": "ok", "domain": ".google.com"}]},
+                                    },
+                                )
+                                break
+
+            sse_thread = threading.Thread(target=_sim_native_host, daemon=True)
+            sse_thread.start()
+            time.sleep(0.15)
+
+            r_disp = client.post(
+                f"{base}/api/v1/twin-bridge/dispatch",
+                headers=hdrs,
+                json={
+                    "action": "cookies.getAll",
+                    "params": {"domains": ["google.com"]},
+                    "browser": "chrome",
+                    "profile_directory": "Profile 1",
+                    "mcp_id": "roshi-google-chat-mcp",
+                },
+            )
+            assert r_disp.status_code == 200
+            disp_data = r_disp.json()
+            assert disp_data["ok"] is True
+            assert disp_data["result"]["cookies"][0]["name"] == "SID"
+            sse_thread.join(timeout=3.0)
+            assert len(received_cmds) == 1
+
+            # Pausing session blocks command dispatch cleanly with 409 BRIDGE_PAUSED
+            r_hb = client.post(
+                f"{base}/api/v1/twin-bridge/heartbeat",
+                headers=hdrs,
+                json={"session_id": "sess-prof1", "paused": True},
+            )
+            assert r_hb.status_code == 200
+            r_paused = client.post(
+                f"{base}/api/v1/twin-bridge/dispatch",
+                headers=hdrs,
+                json={"action": "cookies.getAll", "params": {"domains": ["google.com"]}},
+            )
+            assert r_paused.status_code == 409
+            assert r_paused.json()["error_code"] == "BRIDGE_PAUSED"
+
+            # Unverified / mismatched extension Origin header is rejected
+            r_bad_origin = client.post(
+                f"{base}/api/v1/twin-bridge/register-origin",
+                headers={"Origin": "https://evil.example.com", "Connection": "close"},
+                json={"extension_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+            )
+            assert r_bad_origin.status_code == 403
+            assert get_twin_bridge_auth_path().is_file()
+    finally:
+        core.stop_monitor()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_keisaku_master_toggle_config_daemon_api_and_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from server_manager_mcp.config import load_config, save_settings
+    from server_manager_mcp.dashboard import DASHBOARD_HTML
+    from server_manager_mcp.keisaku import render_keisaku_standalone_html, trigger_blatant_alert
+
+    monkeypatch.setenv("ROSHI_SERVERS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ROSHI_SERVER_MANAGER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("ROSHI_SERVER_KEISAKU_ENABLED", raising=False)
+
+    cfg = load_config()
+    assert cfg.keisaku_enabled is True
+    assert cfg.to_safe_dict()["keisaku_enabled"] is True
+
+    # Persist OFF across reload
+    save_settings(cfg, {"keisaku_enabled": False})
+    reloaded = load_config()
+    assert reloaded.keisaku_enabled is False
+
+    # Env override works too
+    monkeypatch.setenv("ROSHI_SERVER_KEISAKU_ENABLED", "true")
+    assert load_config().keisaku_enabled is True
+    monkeypatch.delenv("ROSHI_SERVER_KEISAKU_ENABLED", raising=False)
+
+    # Daemon skips threat evaluation and popups while keisaku_enabled is False
+    core = DaemonCore(reloaded)
+    eval_calls: list[int] = []
+    monkeypatch.setattr(core.detector, "evaluate", lambda scan, traffic: (eval_calls.append(1), [{"alert_id": "a1"}])[1])
+    res_off = core.run_cycle(emit_popups=False)
+    assert res_off["new_alerts"] == []
+    assert eval_calls == []
+
+    # Direct trigger_blatant_alert refuses non-test alerts when keisaku_enabled is False
+    suppressed = trigger_blatant_alert(reloaded, core.db, {"alert_id": "alt-1", "fingerprint": "fp-1", "evidence": {}})
+    assert suppressed["popup_launched"] is False
+    assert suppressed.get("disabled") is True
+
+    # HTTP toggle endpoint flips off <-> on and updates state
+    httpd = build_http_server(core, host="127.0.0.1", port=0)
+    port = httpd.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    t.start()
+    try:
+        with httpx.Client(timeout=5.0, trust_env=False) as client:
+            r_on = client.post(f"{base}/api/v1/keisaku/toggle", json={"enabled": True})
+            assert r_on.status_code == 200
+            assert r_on.json()["keisaku_enabled"] is True
+
+            st_on = client.get(f"{base}/api/v1/state").json()
+            assert st_on["config"]["keisaku_enabled"] is True
+
+            # Omitting enabled flips current state (True -> False)
+            r_flip = client.post(f"{base}/api/v1/keisaku/toggle", json={})
+            assert r_flip.status_code == 200
+            assert r_flip.json()["keisaku_enabled"] is False
+            assert load_config().keisaku_enabled is False
+    finally:
+        core.stop_monitor()
+        httpd.shutdown()
+        httpd.server_close()
+
+    # Standalone popup HTML and Dashboard HTML expose one-click Turn Off Keisaku controls
+    popup_html = render_keisaku_standalone_html(
+        {"alert_id": "alt-ui1", "severity": "high", "category": "c2_beacon", "title": "Test", "summary": "Test"},
+        "https://roshi.servers.local",
+    )
+    assert "Turn Off Keisaku Alerts" in popup_html
+    assert "/api/v1/keisaku/toggle" in popup_html
+    assert "btn-toggle-keisaku" in DASHBOARD_HTML
+    assert "set-keisaku-enabled" in DASHBOARD_HTML
+    assert "keisaku-off-banner" in DASHBOARD_HTML
+    assert "/api/v1/keisaku/toggle" in DASHBOARD_HTML
+
+
 
 
 

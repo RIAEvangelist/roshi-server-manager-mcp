@@ -258,13 +258,15 @@ class DaemonCore:
             force_refresh_network=force_refresh_network,
         )
         traffic = self.traffic.snapshot(live_listeners=scan.get("listeners"))
-        new_alerts = self.detector.evaluate(scan, traffic)
+        new_alerts: list[dict[str, Any]] = []
+        if self.cfg.keisaku_enabled:
+            new_alerts = self.detector.evaluate(scan, traffic)
 
         with self._lock:
             self._last_scan = scan
             self._last_traffic = traffic
 
-        if emit_popups and new_alerts:
+        if self.cfg.keisaku_enabled and emit_popups and new_alerts:
             for al in new_alerts:
                 try:
                     trigger_blatant_alert(self.cfg, self.db, al)
@@ -273,6 +275,23 @@ class DaemonCore:
 
         self.notify_state_changed()
         return {"scan": scan, "traffic": traffic, "new_alerts": new_alerts}
+
+    def set_keisaku_enabled(self, enabled: bool) -> dict[str, Any]:
+        """Enable or disable Roshi's Watch (Keisaku) security monitoring & popups."""
+        flag = bool(enabled)
+        save_settings(self.cfg, {"keisaku_enabled": flag})
+        self.db.add_event(
+            "keisaku_toggled",
+            f"Roshi's Watch (Keisaku) security monitoring turned {'ON' if flag else 'OFF'}.",
+            severity="info",
+            payload={"keisaku_enabled": flag},
+        )
+        self.notify_state_changed()
+        return {
+            "status": "ok",
+            "keisaku_enabled": bool(self.cfg.keisaku_enabled),
+            "config": self.cfg.to_safe_dict(),
+        }
 
     def notify_state_changed(self) -> None:
         with self._state_cond:
@@ -1148,7 +1167,9 @@ def build_http_server(
                 return
 
             if path == "/api/v1/health":
-                self._send_json({"status": "ok", "pid": os.getpid(), "version": "0.1.0"})
+                from . import __version__
+
+                self._send_json({"status": "ok", "pid": os.getpid(), "version": __version__})
                 return
 
             if path == "/api/v1/hosting":
@@ -1547,8 +1568,27 @@ def build_http_server(
                     self._send_json(res)
                     return
 
+                if path == "/api/v1/keisaku/toggle":
+                    raw_en = body.get("enabled")
+                    if raw_en is None:
+                        target_en = not bool(core.cfg.keisaku_enabled)
+                    elif isinstance(raw_en, str):
+                        target_en = raw_en.strip().lower() in ("1", "true", "yes", "on")
+                    else:
+                        target_en = bool(raw_en)
+                    self._send_json(core.set_keisaku_enabled(target_en))
+                    return
+
                 if path == "/api/v1/settings":
+                    prev_keisaku = bool(core.cfg.keisaku_enabled)
                     save_settings(core.cfg, body)
+                    if bool(core.cfg.keisaku_enabled) != prev_keisaku:
+                        core.db.add_event(
+                            "keisaku_toggled",
+                            f"Roshi's Watch (Keisaku) security monitoring turned {'ON' if core.cfg.keisaku_enabled else 'OFF'}.",
+                            severity="info",
+                            payload={"keisaku_enabled": bool(core.cfg.keisaku_enabled)},
+                        )
                     core.notify_state_changed()
                     self._send_json({"status": "ok", "config": core.cfg.to_safe_dict()})
                     return

@@ -225,6 +225,122 @@ def manage_local_https(action: str = "status", dry_run: bool = True) -> str:
 
 
 @mcp.tool()
+def manage_browser_profiles(
+    action: str = "list",
+    browser: str = "chrome",
+    account_hint: str = "",
+    profile_directory: str = "",
+    mcp_id: str = "",
+    url: str = "",
+    new_window: bool = False,
+) -> str:
+    """Discover Chromium `--profile-directory` profiles, map accounts/MCPs to profiles, or launch Chrome directly to a target URL in the exact profile (even when closed).
+
+    Actions:
+      - list: List discovered Chrome/Edge/Brave profiles from Local State + saved account mappings.
+      - resolve: Resolve which `--profile-directory` matches `account_hint` (email/alias/profile name).
+      - map: Save a persistent `account_hint` -> `profile_directory` mapping in shared TWiN/Roshi-MCP preferences.
+      - unmap: Remove a saved mapping.
+      - open: Open `url` directly in the resolved `--profile-directory` (auto-launches Chrome if closed).
+    """
+    act = (action or "list").strip().lower()
+    if act == "resolve":
+        return _fmt(
+            _client().get(
+                "/api/v1/browser/profiles",
+                params={"browser": browser, "account": account_hint, "mcp_id": mcp_id},
+            )
+        )
+    if act in ("map", "unmap"):
+        return _fmt(
+            _client().post(
+                "/api/v1/browser/profiles/map",
+                {
+                    "action": act,
+                    "browser": browser,
+                    "account_key": account_hint,
+                    "profile_directory": profile_directory,
+                    "mcp_id": mcp_id,
+                },
+            )
+        )
+    if act == "open":
+        return _fmt(
+            _client().post(
+                "/api/v1/browser/open",
+                {
+                    "url": url,
+                    "browser": browser,
+                    "profile_directory": profile_directory or None,
+                    "account_hint": account_hint or None,
+                    "mcp_id": mcp_id,
+                    "new_window": new_window,
+                },
+            )
+        )
+    return _fmt(_client().get("/api/v1/browser/profiles", params={"browser": browser} if browser else None))
+
+
+@mcp.tool()
+def manage_twin_bridge(
+    action: str = "status",
+    browser: str = "",
+    profile_directory: str = "",
+    account_hint: str = "",
+    extension_id: str = "",
+    session_id: str = "",
+    dry_run: bool = False,
+) -> str:
+    """Manage TWiN's Bridge MV3 extension sessions and OS Native Messaging registration (`com.twin.roshi_bridge`).
+
+    Actions:
+      - status / sessions: Show connected TWiN's Bridge browser sessions, active controlled tabs, and recent activity.
+      - install: Install or refresh OS-native Native Messaging host manifests for Chrome, Edge, Brave, Vivaldi, Opera, Chromium, and Firefox.
+      - register_extension: Authorize a specific unpacked or Store Chrome/Edge `extension_id` in Native Messaging `allowed_origins`.
+      - bind_profile: Bind a live TWiN's Bridge `session_id` to a specific `--profile-directory`.
+    """
+    act = (action or "status").strip().lower()
+    if act == "install":
+        return _fmt(
+            _client().post(
+                "/api/v1/twin-bridge/install-native-host",
+                {
+                    "extension_ids": [extension_id] if extension_id else None,
+                    "dry_run": dry_run,
+                },
+            )
+        )
+    if act in ("register_extension", "register-extension", "register"):
+        return _fmt(
+            _client().post(
+                "/api/v1/twin-bridge/register-origin",
+                {
+                    "extension_id": extension_id,
+                    "require_manifest_match": False,
+                },
+            )
+        )
+    if act in ("bind_profile", "bind-profile"):
+        return _fmt(
+            _client().post(
+                "/api/v1/twin-bridge/bind-profile",
+                {
+                    "session_id": session_id,
+                    "profile_directory": profile_directory,
+                },
+            )
+        )
+    params = {}
+    if browser:
+        params["browser"] = browser
+    if profile_directory:
+        params["profile_directory"] = profile_directory
+    if account_hint:
+        params["account_hint"] = account_hint
+    return _fmt(_client().get("/api/v1/twin-bridge/status", params=params or None))
+
+
+@mcp.tool()
 def control_server(server_id: str, action: str = "start", force: bool = False) -> str:
     """Control a registered server: action='start' | 'stop' | 'restart' | 'health' | 'logs' | 'unregister'."""
     act = (action or "").strip().lower()
@@ -305,6 +421,7 @@ def refresh_threat_intel() -> str:
 
 @mcp.tool()
 def manage_settings(
+    keisaku_enabled: bool | None = None,
     popup_alerts_enabled: bool | None = None,
     popup_mode: str | None = None,
     speech_alerts_enabled: bool | None = None,
@@ -319,10 +436,11 @@ def manage_settings(
     alert_on_new_intranet_listener: bool | None = None,
     alert_on_new_internet_listener: bool | None = None,
 ) -> str:
-    """Update Roshi Server Manager guardian settings (popup_mode: standalone_browser | tkinter | both | dashboard_only; speech_profile: fast | quality | instant)."""
+    """Update Roshi Server Manager guardian settings. Set keisaku_enabled=False to completely turn off Keisaku security monitoring and alerts while keeping server, port, and local HTTPS management active (popup_mode: standalone_browser | tkinter | both | dashboard_only; speech_profile: fast | quality | instant)."""
     updates = {
         k: v
         for k, v in {
+            "keisaku_enabled": keisaku_enabled,
             "popup_alerts_enabled": popup_alerts_enabled,
             "popup_mode": popup_mode,
             "speech_alerts_enabled": speech_alerts_enabled,

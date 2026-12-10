@@ -203,6 +203,7 @@ def auto_match_avatar(name: str = "", command: str = "", port: int | None = None
         8790: ("vault-shield", "security"),
         8794: ("vault-shield", "security"),
         8795: ("zen-lantern", "mcp"),
+        8801: ("media-wave", "media"),
         9090: ("telemetry-eye", "monitor"),
         11434: ("ai-shrine", "ai"),
         27017: ("database-pagoda", "database"),

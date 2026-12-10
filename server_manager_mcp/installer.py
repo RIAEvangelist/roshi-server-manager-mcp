@@ -27,6 +27,7 @@ from .db import ServerManagerDB
 from .hostnames import collect_hostname_routes, get_hosts_sync_status, sync_hosts_file
 from .platform_net import get_desktop_session_info, install_os_autostart, is_admin_or_root
 from .tls import ensure_roshi_tls_certs, get_ca_trust_status, install_ca_trust
+from .twin_bridge import ensure_native_messaging_registered
 
 INSTALL_MARKER_NAME = ".install_setup_v1.json"
 
@@ -418,6 +419,11 @@ def _run_ecosystem_install_inner(
     if install_autostart:
         autostart_res = install_os_autostart(cfg, dry_run=False)
 
+    try:
+        native_bridge_res = ensure_native_messaging_registered(daemon_port=cfg.daemon_port, dry_run=dry_run)
+    except Exception as exc:
+        native_bridge_res = {"installed": False, "error": str(exc)}
+
     trust_after = get_ca_trust_status(cfg)
     hosts_after = get_hosts_sync_status(db, daemon_port=cfg.daemon_port)
 
@@ -442,6 +448,7 @@ def _run_ecosystem_install_inner(
         "ca_trust_action": trust_res,
         "hosts_sync_action": hosts_res,
         "autostart": autostart_res,
+        "twin_bridge_native_host": native_bridge_res,
         "recommended_urls": {
             "canonical_https": "https://roshi.servers.local/",
             "zero_admin_https": "https://roshi.servers.localhost/",

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from .client import ServerManagerClient
-from .config import load_config
+from .config import load_config, save_settings
 from .daemon import is_daemon_running, start_daemon_background, stop_daemon_background
 from .db import ServerManagerDB
 from .desktop_app import (
@@ -87,6 +87,8 @@ def main() -> int:
 
     p_alerts = sub.add_parser("alerts", help="List security alerts")
     p_alerts.add_argument("--status", default="open", choices=["open", "snoozed", "resolved", "all"])
+    p_kei = sub.add_parser("keisaku", help="Easily turn Roshi's Watch (Keisaku) security monitoring on, off, or check status")
+    p_kei.add_argument("action", choices=["on", "off", "status"])
     sub.add_parser("test-keisaku", help="Trigger a safe simulated Keisaku desktop warning popup")
 
     args = parser.parse_args()
@@ -235,6 +237,24 @@ def main() -> int:
     if args.cmd == "stop":
         print(json.dumps(client.post(f"/api/v1/servers/{args.server_id}/stop"), indent=2))
         return 0
+    if args.cmd == "keisaku":
+        up, _ = is_daemon_running(cfg)
+        if args.action == "status":
+            if up:
+                st = client.get("/api/v1/state")
+                en = bool((st.get("config") or {}).get("keisaku_enabled", True))
+            else:
+                en = bool(cfg.keisaku_enabled)
+            print(json.dumps({"keisaku_enabled": en, "daemon_running": up}, indent=2))
+            return 0
+        target = args.action == "on"
+        if up:
+            print(json.dumps(client.post("/api/v1/keisaku/toggle", {"enabled": target}), indent=2))
+        else:
+            save_settings(cfg, {"keisaku_enabled": target})
+            print(json.dumps({"status": "ok", "keisaku_enabled": cfg.keisaku_enabled, "daemon_running": False}, indent=2))
+        return 0
+
     if args.cmd == "alerts":
         print(json.dumps(client.get("/api/v1/alerts", params={"status": args.status}), indent=2))
         return 0

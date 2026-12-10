@@ -39,3 +39,4 @@ Cross-platform (Windows, macOS, Linux) control plane for managing registered ser
   - **`pass`**: Snoozes the alert for the configured window while continuing to observe.
   - **`not_a_threat`**: Adds a structured allowlist rule so the process/endpoint stops alerting.
 - Call `trigger_test_keisaku_alert()` to preview Roshi's always-on-top Keisaku desktop warning popup.
+- **Turn Keisaku off/on anytime (for non-security-minded users)**: Call `manage_settings(keisaku_enabled=False)` (or CLI `roshi-servers keisaku off` / `on` / `status`, or click **Keisaku: ON/OFF** in the dashboard top bar or **Turn Off Keisaku Alerts** right inside any Keisaku popup) to completely disable threat monitoring and alerts while server management, port discovery, and `roshi.*.local` HTTPS continue working normally.

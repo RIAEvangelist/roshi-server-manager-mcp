@@ -33,6 +33,7 @@ CANONICAL_ROSHI_HOSTNAMES: dict[str, str] = {
     "roshi-environment-mcp": "roshi.env.local",
     "roshi-disk-space-mcp": "roshi.disk.local",
     "roshi-tyler-tech-mcp": "roshi.tyler.local",
+    "roshi-ftr-mcp": "roshi.ftr.local",
 }
 
 # Canonical sibling Roshi MCP daemons (server_id, display_name, hostname, default_port)
@@ -49,6 +50,7 @@ CANONICAL_ROSHI_SIBLINGS: tuple[tuple[str, str, str, int], ...] = (
     ("roshi-environment-mcp", "Roshi's Environment Manager", "roshi.env.local", 8795),
     ("roshi-disk-space-mcp", "Roshi's Disk Space MCP", "roshi.disk.local", 8797),
     ("roshi-tyler-tech-mcp", "Roshi's Tyler Tech MCP", "roshi.tyler.local", 8798),
+    ("roshi-ftr-mcp", "Roshi's FTR MCP", "roshi.ftr.local", 8801),
 )
 
 # Canonical daemon launch specs for on-demand socket activation when a PWA/browser visits https://roshi.<service>.local/
@@ -171,6 +173,16 @@ ROSHI_MCP_DAEMON_SPECS: dict[str, dict[str, Any]] = {
         "args": ["-m", "tyler_tech_mcp.cli", "dashboard", "--host", "127.0.0.1", "--port", "8798"],
         "category": "mcp",
         "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+    "roshi-ftr-mcp": {
+        "name": "Roshi's FTR MCP",
+        "hostname": "roshi.ftr.local",
+        "port": 8801,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "ftr_mcp.cli", "dashboard", "--host", "127.0.0.1", "--port", "8801"],
+        "category": "media",
+        "avatar_preset": "media-wave",
         "auto_start": False,
     },
 }

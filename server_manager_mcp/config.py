@@ -50,6 +50,7 @@ class ServerManagerConfig:
     hosting_mode: str = "local_only"  # local_only | intranet
     require_auth: bool = False
     scan_interval_sec: float = 4.0
+    keisaku_enabled: bool = True
     popup_alerts_enabled: bool = True
     popup_mode: str = "standalone_browser"  # standalone_browser | tkinter | both | dashboard_only
     speech_alerts_enabled: bool = False
@@ -135,6 +136,7 @@ class ServerManagerConfig:
             "token_configured": bool(self.daemon_token),
             "token_preview": mask_token(self.daemon_token),
             "scan_interval_sec": self.scan_interval_sec,
+            "keisaku_enabled": bool(self.keisaku_enabled),
             "popup_alerts_enabled": self.popup_alerts_enabled,
             "popup_mode": self.popup_mode,
             "speech_alerts_enabled": self.speech_alerts_enabled,
@@ -175,6 +177,7 @@ def load_config() -> ServerManagerConfig:
                     "hosting_mode",
                     "require_auth",
                     "scan_interval_sec",
+                    "keisaku_enabled",
                     "popup_alerts_enabled",
                     "popup_mode",
                     "speech_alerts_enabled",
@@ -206,6 +209,8 @@ def load_config() -> ServerManagerConfig:
             pass
     if env_token := os.environ.get("ROSHI_SERVER_DAEMON_TOKEN"):
         cfg.daemon_token = env_token.strip() or None
+    if env_keisaku := os.environ.get("ROSHI_SERVER_KEISAKU_ENABLED"):
+        cfg.keisaku_enabled = env_keisaku.strip().lower() not in ("0", "false", "no", "off")
     if env_popups := os.environ.get("ROSHI_SERVER_POPUP_ALERTS"):
         cfg.popup_alerts_enabled = env_popups.strip().lower() not in ("0", "false", "no", "off")
 
@@ -265,6 +270,7 @@ def save_hosting_settings(
 def save_settings(cfg: ServerManagerConfig, updates: dict[str, Any]) -> ServerManagerConfig:
     allowed = {
         "scan_interval_sec": float,
+        "keisaku_enabled": bool,
         "popup_alerts_enabled": bool,
         "popup_mode": str,
         "speech_alerts_enabled": bool,

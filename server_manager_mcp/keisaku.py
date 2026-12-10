@@ -836,10 +836,17 @@ def render_keisaku_standalone_html(alert: dict[str, Any], daemon_url: str) -> st
     #status {{ font-size: 13px; font-weight: 600; min-height: 18px; color: var(--accent); }}
     footer {{
       padding: 10px 20px; border-top: 1px solid var(--border);
-      display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted);
+      display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+      font-size: 12px; color: var(--muted);
     }}
     footer a {{ color: var(--accent); text-decoration: none; }}
     footer a:hover {{ text-decoration: underline; }}
+    .footer-links {{ display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
+    .turn-off-btn {{
+      background: transparent; color: #cbd5e1; border: 1px solid rgba(148,163,184,0.35);
+      border-radius: 7px; padding: 4px 10px; font-size: 11.5px; font-weight: 600;
+    }}
+    .turn-off-btn:hover {{ background: rgba(148,163,184,0.14); color: #fff; border-color: rgba(212,168,83,0.65); }}
   </style>
 </head>
 <body>
@@ -874,11 +881,36 @@ def render_keisaku_standalone_html(alert: dict[str, Any], daemon_url: str) -> st
     </div>
   </main>
   <footer>
-    <a href="{esc(daemon_url)}" target="_blank" rel="noopener">Open Full Dashboard</a>
+    <div class="footer-links">
+      <a href="{esc(daemon_url)}" target="_blank" rel="noopener">Open Full Dashboard</a>
+      <button type="button" class="turn-off-btn" id="btn-turn-off-keisaku" onclick="turnOffKeisaku()" title="Turn off Keisaku security monitoring &amp; popups (server management keeps working)">Turn Off Keisaku Alerts</button>
+    </div>
     <span>Alert ID: {aid}</span>
   </footer>
   <script>
     window.focus();
+    async function turnOffKeisaku() {{
+      if (!confirm("Turn off Roshi's Watch (Keisaku) security monitoring & alerts?\\n\\nServer & port management will keep working normally, and you can turn Keisaku back on anytime in the Dashboard.")) return;
+      document.querySelectorAll('button').forEach((b) => b.disabled = true);
+      const st = document.getElementById('status');
+      st.textContent = 'Turning off Keisaku security alerts...';
+      try {{
+        const res = await fetch('/api/v1/keisaku/toggle', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ enabled: false }})
+        }});
+        const data = await res.json().catch(() => ({{}}));
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        st.style.color = '#34d399';
+        st.textContent = 'Keisaku turned off. You can turn it back on anytime in the Dashboard.';
+        setTimeout(() => window.close(), 1300);
+      }} catch (e) {{
+        st.style.color = '#f87171';
+        st.textContent = 'Error: ' + e.message;
+        document.querySelectorAll('button').forEach((b) => b.disabled = false);
+      }}
+    }}
     async function judge(decision) {{
       document.querySelectorAll('button').forEach((b) => b.disabled = true);
       const st = document.getElementById('status');
@@ -931,6 +963,12 @@ def trigger_blatant_alert(
     """
     global _LAST_GLOBAL_POPUP_TS
     is_test = bool((alert.get("evidence") or {}).get("is_test"))
+    if not cfg.keisaku_enabled and not is_test:
+        return {
+            "popup_launched": False,
+            "disabled": True,
+            "reason": "Roshi's Watch (Keisaku) security monitoring is turned off.",
+        }
     fp = str(alert.get("fingerprint") or alert.get("alert_id") or "")
     now = time.time()
 
@@ -1475,6 +1513,77 @@ def run_keisaku_popup_window(alert: dict[str, Any], daemon_url: str, token: str 
         font=("Segoe UI", 9, "underline"),
         cursor="hand2",
     ).pack(side="left")
+
+    def _turn_off_keisaku() -> None:
+        try:
+            from tkinter import messagebox
+
+            if not messagebox.askyesno(
+                "Turn Off Keisaku Alerts",
+                "Turn off Roshi's Watch (Keisaku) security monitoring & alerts?\n\n"
+                "Server & port management will keep working normally, and you can turn Keisaku back on anytime in the Dashboard.",
+                parent=root,
+            ):
+                return
+        except Exception:
+            pass
+        for b in btn_refs:
+            b.configure(state="disabled")
+        status_var.set("Turning off Keisaku security alerts...")
+        root.update_idletasks()
+
+        def _worker() -> None:
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            verify = build_client_ssl_context()
+            urls = [daemon_url.rstrip("/")]
+            if "http://127.0.0.1:8790" not in urls:
+                urls.append("http://127.0.0.1:8790")
+            ok = False
+            msg = "Could not reach daemon"
+            for base in urls:
+                try:
+                    with httpx.Client(timeout=8.0, trust_env=False, verify=verify) as client:
+                        resp = client.post(
+                            f"{base}/api/v1/keisaku/toggle",
+                            json={"enabled": False},
+                            headers=headers,
+                        )
+                    ok = resp.status_code < 400
+                    msg = (
+                        "Keisaku turned off. Re-enable anytime in the Dashboard."
+                        if ok
+                        else f"Daemon returned {resp.status_code}: {resp.text[:140]}"
+                    )
+                    break
+                except Exception as exc:
+                    ok = False
+                    msg = f"Could not reach daemon: {exc}"
+
+            def _finish() -> None:
+                status_var.set(msg)
+                status_lbl.configure(fg="#34d399" if ok else "#f87171")
+                root.after(1300 if ok else 2600, root.destroy)
+
+            root.after(0, _finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    b_off = tk.Button(
+        footer,
+        text="Turn Off Keisaku Alerts",
+        command=_turn_off_keisaku,
+        bg="#162235",
+        fg="#cbd5e1",
+        activebackground="#334155",
+        activeforeground="#ffffff",
+        relief="flat",
+        font=("Segoe UI", 8, "bold"),
+        padx=8,
+        pady=3,
+        cursor="hand2",
+    )
+    b_off.pack(side="left", padx=(12, 0))
+    btn_refs.append(b_off)
     tk.Label(footer, text=f"Alert ID: {alert.get('alert_id')}", bg="#0b1322", fg="#64748b", font=("Consolas", 8)).pack(side="right")
 
     # Gentle border pulse to make it unmistakably noticeable

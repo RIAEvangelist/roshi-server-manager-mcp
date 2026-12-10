@@ -80,6 +80,12 @@ def ensure_roshi_tls_certs(
         "roshi.env.localhost",
         "roshi.onelegal.local",
         "roshi.onelegal.localhost",
+        "roshi.disk.local",
+        "roshi.disk.localhost",
+        "roshi.tyler.local",
+        "roshi.tyler.localhost",
+        "roshi.ftr.local",
+        "roshi.ftr.localhost",
     }
     for hn in hostnames:
         clean = (hn or "").strip().lower()

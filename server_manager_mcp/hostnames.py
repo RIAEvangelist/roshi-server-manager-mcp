@@ -33,7 +33,9 @@ CANONICAL_ROSHI_HOSTNAMES: dict[str, str] = {
     "roshi-environment-mcp": "roshi.env.local",
     "roshi-disk-space-mcp": "roshi.disk.local",
     "roshi-tyler-tech-mcp": "roshi.tyler.local",
+    "roshi-truefiling-mcp": "roshi.truefiling.local",
     "roshi-ftr-mcp": "roshi.ftr.local",
+    "roshi-chase-mcp": "roshi.chase.local",
 }
 
 # Canonical sibling Roshi MCP daemons (server_id, display_name, hostname, default_port)
@@ -50,7 +52,9 @@ CANONICAL_ROSHI_SIBLINGS: tuple[tuple[str, str, str, int], ...] = (
     ("roshi-environment-mcp", "Roshi's Environment Manager", "roshi.env.local", 8795),
     ("roshi-disk-space-mcp", "Roshi's Disk Space MCP", "roshi.disk.local", 8797),
     ("roshi-tyler-tech-mcp", "Roshi's Tyler Tech MCP", "roshi.tyler.local", 8798),
+    ("roshi-truefiling-mcp", "Roshi's TrueFiling MCP", "roshi.truefiling.local", 8799),
     ("roshi-ftr-mcp", "Roshi's FTR MCP", "roshi.ftr.local", 8801),
+    ("roshi-chase-mcp", "Roshi's Chase MCP", "roshi.chase.local", 8802),
 )
 
 # Canonical daemon launch specs for on-demand socket activation when a PWA/browser visits https://roshi.<service>.local/
@@ -171,6 +175,26 @@ ROSHI_MCP_DAEMON_SPECS: dict[str, dict[str, Any]] = {
         "port": 8798,
         "health_path": "/api/v1/health",
         "args": ["-m", "tyler_tech_mcp.cli", "dashboard", "--host", "127.0.0.1", "--port", "8798"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+    "roshi-truefiling-mcp": {
+        "name": "Roshi's TrueFiling MCP",
+        "hostname": "roshi.truefiling.local",
+        "port": 8799,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "truefiling_mcp.cli", "dashboard", "--port", "8799"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
+    "roshi-chase-mcp": {
+        "name": "Roshi's Chase MCP",
+        "hostname": "roshi.chase.local",
+        "port": 8802,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "chase_mcp.cli", "dashboard", "--port", "8802"],
         "category": "mcp",
         "avatar_preset": "mcp-bridge",
         "auto_start": False,

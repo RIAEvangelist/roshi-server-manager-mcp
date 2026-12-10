@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .db import ServerManagerDB
-from .platform_net import get_primary_lan_ipv4, is_admin_or_root, is_loopback_ip, is_private_lan_ip
+from .platform_net import get_lan_ipv4_addresses, get_primary_lan_ipv4, is_admin_or_root, is_loopback_ip, is_private_lan_ip
 
 MANAGED_START = "# >>> ROSHI SERVER MANAGER HOSTNAMES >>>"
 MANAGED_END = "# <<< ROSHI SERVER MANAGER HOSTNAMES <<<"
@@ -381,14 +381,43 @@ def _parse_dns_questions(packet: bytes) -> list[tuple[str, int, int]]:
     return questions
 
 
-def build_mdns_a_response(qname: str, ip_v4: str = "127.0.0.1", ttl: int = 120, tx_id: int = 0) -> bytes:
+def get_machine_mdns_hostnames() -> tuple[str, set[str]]:
+    """Return `(primary_mdns, aliases)` for this host's machine name, e.g. `('codex-prime.local', {'codex-prime.local', 'codex_prime.local'})`."""
+    raw = (socket.gethostname() or "").strip().split(".", 1)[0]
+    slug = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-")
+    primary = f"{slug}.local" if slug else ""
+    aliases: set[str] = set()
+    if primary:
+        aliases.add(primary)
+    raw_low = raw.lower().strip(".")
+    if raw_low:
+        aliases.add(f"{raw_low}.local")
+    return primary, aliases
+
+
+def build_mdns_a_response(
+    qname: str,
+    ip_v4: str = "127.0.0.1",
+    ttl: int = 120,
+    tx_id: int = 0,
+    *,
+    legacy_question: tuple[str, int, int] | None = None,
+    cache_flush: bool = True,
+) -> bytes:
     """Build a minimal RFC 6762 mDNS A-record response packet mapping qname -> ip_v4."""
-    # Header: ID, Flags (0x8400 = standard response, authoritative), QDCOUNT=0, ANCOUNT=1, NSCOUNT=0, ARCOUNT=0
-    header = struct.pack("!HHHHHH", tx_id, 0x8400, 0, 1, 0, 0)
-    # Answer: Name, Type=A (1), Class=IN|cache-flush (0x8001), TTL, RDLENGTH=4, IPv4 bytes
+    q_bytes = b""
+    qdcount = 0
+    if legacy_question is not None:
+        lq_name, lq_type, lq_class = legacy_question
+        q_bytes = _encode_dns_name(lq_name) + struct.pack("!HH", lq_type, lq_class & 0x7FFF)
+        qdcount = 1
+    # Header: ID, Flags (0x8400 = standard response, authoritative), QDCOUNT, ANCOUNT=1, NSCOUNT=0, ARCOUNT=0
+    header = struct.pack("!HHHHHH", tx_id & 0xFFFF, 0x8400, qdcount, 1, 0, 0)
+    # Answer: Name, Type=A (1), Class=IN|cache-flush (0x8001) or IN (0x0001), TTL, RDLENGTH=4, IPv4 bytes
     rdata = socket.inet_aton(ip_v4)
-    answer = _encode_dns_name(qname) + struct.pack("!HHIH", 1, 0x8001, ttl, len(rdata)) + rdata
-    return header + answer
+    rr_class = 0x8001 if cache_flush else 0x0001
+    answer = _encode_dns_name(qname) + struct.pack("!HHIH", 1, rr_class, int(ttl), len(rdata)) + rdata
+    return header + q_bytes + answer
 
 
 class MDNSResponder:
@@ -449,8 +478,16 @@ class MDNSResponder:
                 except OSError:
                     pass
             sock.bind(("", self.MDNS_PORT))
-            mreq = struct.pack("=4s4s", socket.inet_aton(self.MDNS_ADDR), socket.inet_aton("0.0.0.0"))
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            joined = False
+            for iface in ["0.0.0.0", *get_lan_ipv4_addresses()]:
+                try:
+                    mreq = struct.pack("=4s4s", socket.inet_aton(self.MDNS_ADDR), socket.inet_aton(iface))
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                    joined = True
+                except OSError:
+                    continue
+            if not joined:
+                raise OSError("Failed to join mDNS multicast group 224.0.0.251")
             try:
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
@@ -470,7 +507,27 @@ class MDNSResponder:
         self.active = True
         self._thread = threading.Thread(target=self._serve_loop, daemon=True, name="rsm-mdns")
         self._thread.start()
+        self.announce_machine()
         return True
+
+    def announce_machine(self) -> None:
+        """Send an unsolicited RFC 6762 A-record announcement for `<machine-name>.local` on active LAN interfaces."""
+        if not self._sock:
+            return
+        lan_ip = self._get_lan_ip()
+        if not lan_ip or not is_private_lan_ip(lan_ip):
+            return
+        primary_mdns, _aliases = get_machine_mdns_hostnames()
+        if not primary_mdns:
+            return
+        pkt = build_mdns_a_response(primary_mdns, lan_ip, ttl=120, tx_id=0, cache_flush=True)
+        for iface in get_lan_ipv4_addresses() or ["0.0.0.0"]:
+            try:
+                if iface != "0.0.0.0":
+                    self._sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(iface))
+                self._sock.sendto(pkt, (self.MDNS_ADDR, self.MDNS_PORT))
+            except OSError:
+                continue
 
     def stop(self) -> None:
         self._stop.set()
@@ -509,12 +566,21 @@ class MDNSResponder:
                 answer_ip = self.resolve_answer_ip(qname, sender_ip)
                 if not answer_ip:
                     continue
-                resp = build_mdns_a_response(qname, answer_ip, ttl=120, tx_id=0)
+                resp = build_mdns_a_response(qname, answer_ip, ttl=120, tx_id=0, cache_flush=True)
                 try:
-                    # Unicast-response bit (0x8000 in qclass) or non-5353 source port -> reply unicast too
-                    if (qclass & 0x8000) or addr[1] != self.MDNS_PORT:
-                        resp_u = build_mdns_a_response(qname, answer_ip, ttl=120, tx_id=tx_id)
-                        self._sock.sendto(resp_u, addr)
+                    # RFC 6762 §6.7 legacy unicast query (non-5353 source port) -> echo TXID & Question, TTL=10, no cache-flush
+                    if addr[1] != self.MDNS_PORT:
+                        resp_legacy = build_mdns_a_response(
+                            qname,
+                            answer_ip,
+                            ttl=10,
+                            tx_id=tx_id,
+                            legacy_question=(qname, qtype, qclass),
+                            cache_flush=False,
+                        )
+                        self._sock.sendto(resp_legacy, addr)
+                    elif qclass & 0x8000:
+                        self._sock.sendto(resp, addr)
                     self._sock.sendto(resp, (self.MDNS_ADDR, self.MDNS_PORT))
                 except OSError:
                     pass

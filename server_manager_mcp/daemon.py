@@ -44,7 +44,14 @@ from .desktop_app import (
     is_loopback_request,
     open_dashboard_window,
 )
-from .hostnames import MDNSResponder, collect_hostname_routes, get_hosts_sync_status, normalize_local_hostname, sync_hosts_file
+from .hostnames import (
+    MDNSResponder,
+    collect_hostname_routes,
+    get_hosts_sync_status,
+    get_machine_mdns_hostnames,
+    normalize_local_hostname,
+    sync_hosts_file,
+)
 from .installer import run_ecosystem_install
 from .tls import build_client_ssl_context, build_ssl_context, ensure_roshi_tls_certs, get_ca_trust_status, install_ca_trust
 from .keisaku import (
@@ -112,7 +119,10 @@ class DaemonCore:
             port_80_active=self.port_80_active,
             self_exposure=self.cfg.hosting_mode,
         )
-        return {r["hostname"].lower() for r in routes if r.get("hostname", "").endswith(".local")}
+        names = {r["hostname"].lower() for r in routes if r.get("hostname", "").endswith(".local")}
+        _primary, machine_aliases = get_machine_mdns_hostnames()
+        names.update(machine_aliases)
+        return names
 
     def _get_intranet_mdns_hostnames(self) -> set[str]:
         routes = collect_hostname_routes(
@@ -121,25 +131,33 @@ class DaemonCore:
             port_80_active=self.port_80_active,
             self_exposure=self.cfg.hosting_mode,
         )
-        return {
+        names = {
             r["hostname"].lower()
             for r in routes
             if r.get("hostname", "").endswith(".local")
             and r.get("expected_exposure") in ("intranet", "exposed_internet")
         }
+        # Always advertise this machine's `<machine-name>.local` mDNS name to LAN devices
+        _primary, machine_aliases = get_machine_mdns_hostnames()
+        names.update(machine_aliases)
+        return names
 
     def get_hosting_status(self) -> dict[str, Any]:
         """Return safe, secret-free hosting & intranet access info for Server Manager itself."""
         mode = self.cfg.hosting_mode if self.cfg.hosting_mode in ("local_only", "intranet") else "local_only"
         lan_ips = get_lan_ipv4_addresses()
         primary_lan_ip = lan_ips[0] if lan_ips else None
+        machine_mdns, _ = get_machine_mdns_hostnames()
+        mdns_url = f"http://{machine_mdns}:{self.cfg.daemon_port}/" if machine_mdns else ""
         intranet_urls: list[str] = []
         if mode == "intranet":
-            intranet_urls.append(self.cfg.dashboard_url)
+            if mdns_url:
+                intranet_urls.append(mdns_url)
             for ip in lan_ips:
+                intranet_urls.append(f"http://{ip}:{self.cfg.daemon_port}/")
                 if self.port_443_active:
                     intranet_urls.append(f"https://{ip}/")
-                intranet_urls.append(f"http://{ip}:{self.cfg.daemon_port}/")
+            intranet_urls.append(self.cfg.dashboard_url)
 
         auth_required = bool(self.cfg.require_auth or mode == "intranet")
         if mode == "intranet":
@@ -164,6 +182,8 @@ class DaemonCore:
             "port": self.cfg.daemon_port,
             "canonical_url": self.cfg.dashboard_url,
             "zero_config_url": "https://roshi.servers.localhost/",
+            "mdns_hostname": machine_mdns,
+            "mdns_url": mdns_url,
             "lan_ips": lan_ips,
             "primary_lan_ip": primary_lan_ip,
             "intranet_urls": intranet_urls,

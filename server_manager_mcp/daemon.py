@@ -968,6 +968,78 @@ def build_http_server(
             data = json.dumps(obj, default=str).encode("utf-8")
             self._send_bytes(data, "application/json; charset=utf-8", status=status, extra_headers=extra_headers)
 
+        def end_headers(self) -> None:
+            if not getattr(self, "_rsh_cors_injected", False) and getattr(self, "_rsh_cors_origin", None):
+                self._rsh_cors_injected = True
+                self.send_header("Access-Control-Allow-Origin", str(self._rsh_cors_origin))
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Credentials", "true")
+            super().end_headers()
+
+        def _enforce_http_security(self, method: str, path: str, *, head_only: bool = False) -> bool:
+            from .lan_share import evaluate_http_security
+
+            self._rsh_cors_origin = None
+            self._rsh_cors_injected = False
+            client_ip = self._client_ip()
+            _primary_mdns, machine_aliases = get_machine_mdns_hostnames()
+            registered_hosts: set[str] = {
+                CANONICAL_HOSTNAME,
+                CANONICAL_HOSTNAME.replace(".local", ".localhost"),
+                *(machine_aliases or ()),
+                *(load_custom_domains(core.cfg) or ()),
+            }
+            for r in collect_hostname_routes(
+                core.db,
+                daemon_port=core.cfg.daemon_port,
+                self_exposure=core.cfg.hosting_mode,
+            ):
+                for key in ("hostname", "localhost_alias"):
+                    h = str(r.get(key) or "").strip()
+                    if h:
+                        registered_hosts.add(h)
+            any_intranet = (
+                core.cfg.hosting_mode == "intranet"
+                or bind_host not in ("127.0.0.1", "localhost", "::1")
+                or any(s.get("expected_exposure") in ("intranet", "exposed_internet") for s in core.db.list_servers())
+            )
+            lan_ip = get_primary_lan_ipv4()
+            sec = evaluate_http_security(
+                method,
+                path,
+                self.headers,
+                client_ip=client_ip,
+                local_hostname=CANONICAL_HOSTNAME,
+                mdns_hostname=_primary_mdns,
+                registered_hosts=registered_hosts,
+                intranet_enabled=bool(any_intranet),
+                lan_ips=[lan_ip] if lan_ip else (),
+                allow_trusted_web_origins=True,
+                allow_extension_origins_on_twin_bridge=is_loopback_ip(client_ip),
+            )
+            if not sec["allowed"]:
+                status = int(sec["status"])
+                if head_only:
+                    self._rsh_cors_injected = True
+                    self.send_response(status)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self._send_json({"error": sec["error"]}, status=status)
+                return False
+            if sec["handled"]:
+                self._rsh_cors_injected = True
+                status = int(sec["status"])
+                self.send_response(status)
+                if status == 204:
+                    for hk, hv in dict(sec["preflight_headers"]).items():
+                        self.send_header(hk, hv)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return False
+            self._rsh_cors_origin = sec["cors_origin"]
+            return True
+
         def _resolve_target_exposure(self, target: dict[str, Any]) -> str:
             """Look up the authoritative expected_exposure for a proxied route from SQLite DB (default 'local_only')."""
             sid = target.get("server_id")
@@ -1016,6 +1088,24 @@ def build_http_server(
                         self.end_headers()
                     else:
                         self._send_json({"error": msg, "host": raw_host_hdr, "machine_slug": slug}, status=404)
+                    return True
+                from .lan_share import is_allowed_host_header
+
+                lan_ip = get_primary_lan_ipv4()
+                if not is_allowed_host_header(
+                    self.headers.get("Host") or "",
+                    local_hostname=CANONICAL_HOSTNAME,
+                    mdns_hostname=primary_machine_mdns,
+                    registered_hosts=self_hosts,
+                    intranet_enabled=(core.cfg.hosting_mode == "intranet" or bind_host not in ("127.0.0.1", "localhost", "::1")),
+                    lan_ips=[lan_ip] if lan_ip else (),
+                ):
+                    if method == "HEAD":
+                        self.send_response(403)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    else:
+                        self._send_json({"error": "Forbidden: untrusted Host header (DNS rebinding protection)."}, status=403)
                     return True
                 return False
 
@@ -1158,6 +1248,8 @@ def build_http_server(
                         with client.stream(method, upstream_url, headers=fwd_headers) as resp:
                             ctype_up = (resp.headers.get("content-type") or "").lower()
                             if "text/event-stream" in ctype_up:
+                                if resp.status_code == 403 or any(hk.lower() == "access-control-allow-origin" for hk in resp.headers):
+                                    self._rsh_cors_injected = True
                                 self.send_response(resp.status_code)
                                 for hk, hv in resp.headers.items():
                                     if hk.lower() not in ("transfer-encoding", "connection", "content-encoding", "content-length"):
@@ -1176,6 +1268,8 @@ def build_http_server(
                                     pass
                                 return True
                             raw = resp.read()
+                            if resp.status_code == 403 or any(hk.lower() == "access-control-allow-origin" for hk in resp.headers):
+                                self._rsh_cors_injected = True
                             self.send_response(resp.status_code)
                             for hk, hv in resp.headers.items():
                                 if hk.lower() not in ("transfer-encoding", "connection", "content-encoding", "content-length"):
@@ -1189,6 +1283,8 @@ def build_http_server(
                     resp = client.request(method, upstream_url, content=body, headers=fwd_headers)
                     if method == "HEAD" and resp.status_code in (405, 501):
                         resp = client.request("GET", upstream_url, headers=fwd_headers)
+                if resp.status_code == 403 or any(hk.lower() == "access-control-allow-origin" for hk in resp.headers):
+                    self._rsh_cors_injected = True
                 self.send_response(resp.status_code)
                 for hk, hv in resp.headers.items():
                     if hk.lower() not in ("transfer-encoding", "connection", "content-encoding", "content-length"):
@@ -1262,10 +1358,12 @@ def build_http_server(
             return True
 
         def do_HEAD(self) -> None:  # noqa: N802
-            if self._maybe_proxy_by_hostname("HEAD"):
-                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if not self._enforce_http_security("HEAD", path, head_only=True):
+                return
+            if self._maybe_proxy_by_hostname("HEAD"):
+                return
 
             if path in ("/", "/index.html"):
                 data = DASHBOARD_HTML.encode("utf-8")
@@ -1323,16 +1421,9 @@ def build_http_server(
 
         def do_OPTIONS(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
-            origin = (self.headers.get("Origin") or "").strip()
-            is_ext_origin = origin.startswith(("chrome-extension://", "moz-extension://"))
-            if parsed.path.startswith("/api/v1/twin-bridge/") and is_loopback_ip(self._client_ip()) and is_ext_origin:
-                self.send_response(204)
-                self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-                self.send_header("Access-Control-Max-Age", "300")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+            if not self._enforce_http_security("OPTIONS", parsed.path):
+                return
+            if self._maybe_proxy_by_hostname("OPTIONS"):
                 return
             self.send_response(405)
             self.send_header("Content-Length", "0")
@@ -1386,6 +1477,8 @@ def build_http_server(
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if not self._enforce_http_security("GET", path):
+                return
             if self._maybe_serve_trust_bootstrap(path):
                 return
             if self._maybe_proxy_by_hostname("GET"):
@@ -1733,10 +1826,12 @@ def build_http_server(
             self._send_json({"error": f"Unknown endpoint: {path}"}, status=404)
 
         def do_POST(self) -> None:  # noqa: N802
-            if self._maybe_proxy_by_hostname("POST"):
-                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if not self._enforce_http_security("POST", path):
+                return
+            if self._maybe_proxy_by_hostname("POST"):
+                return
 
             if path == "/api/v1/hosting/session":
                 import hmac as _hmac
@@ -2259,10 +2354,12 @@ def build_http_server(
                         require_manifest_match=bool(body.get("require_manifest_match", True)),
                     )
                     if origin_hdr.startswith(("chrome-extension://", "moz-extension://")):
+                        self._rsh_cors_injected = True
                         raw_bytes = json.dumps(res, default=str).encode("utf-8")
                         self.send_response(code)
                         self.send_header("Content-Type", "application/json; charset=utf-8")
                         self.send_header("Access-Control-Allow-Origin", origin_hdr)
+                        self.send_header("Vary", "Origin")
                         self.send_header("Content-Length", str(len(raw_bytes)))
                         self.send_header("Cache-Control", "no-store")
                         self.end_headers()
@@ -2448,11 +2545,29 @@ def build_http_server(
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
 
-        def do_DELETE(self) -> None:  # noqa: N802
-            if self._maybe_proxy_by_hostname("DELETE"):
+        def do_PUT(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if not self._enforce_http_security("PUT", parsed.path):
                 return
+            if self._maybe_proxy_by_hostname("PUT"):
+                return
+            self._send_json({"error": "Method not allowed"}, status=405)
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if not self._enforce_http_security("PATCH", parsed.path):
+                return
+            if self._maybe_proxy_by_hostname("PATCH"):
+                return
+            self._send_json({"error": "Method not allowed"}, status=405)
+
+        def do_DELETE(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if not self._enforce_http_security("DELETE", path):
+                return
+            if self._maybe_proxy_by_hostname("DELETE"):
+                return
             if path == "/api/v1/hosting/session":
                 from .lan_share import build_clear_session_cookie_header
 

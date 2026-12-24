@@ -2343,7 +2343,7 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
 
     $('btn-install-setup').addEventListener('click', async () => {
       try {
-        const res = await api('/api/v1/install/setup', { method: 'POST', body: JSON.stringify({ trust_ca: true, sync_hosts: true, allow_elevation: true, dry_run: false }) });
+        const res = await api('/api/v1/install/setup', { method: 'POST', body: JSON.stringify({ trust_ca: true, sync_hosts: true, allow_elevation: true, force_prompt: true, dry_run: false }) });
         const trusted = res.trust?.trusted ? 'Trusted ✅' : 'Pending';
         const synced = res.hostnames?.synced ? 'Synced ✅' : 'Pending';
         alert(`Roshi Local HTTPS + .local Setup: ${res.status}\\nCA Trust: ${trusted}\\nHosts (.local): ${synced}\\n\\nTry: https://roshi.servers.local/ or https://roshi.servers.localhost/`);
@@ -2369,7 +2369,7 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
 
     $('btn-sync-hosts').addEventListener('click', async () => {
       try {
-        const res = await api('/api/v1/hostnames/sync', { method: 'POST', body: JSON.stringify({ dry_run: false, allow_elevation: true }) });
+        const res = await api('/api/v1/hostnames/sync', { method: 'POST', body: JSON.stringify({ dry_run: false, allow_elevation: true, force_prompt: true }) });
         if (res.status === 'synced') {
           alert(`Synced all roshi.*.local hostnames to ${res.hosts_path}!`);
         } else {

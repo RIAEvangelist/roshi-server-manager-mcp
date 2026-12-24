@@ -2004,12 +2004,13 @@ def build_http_server(
 
                 if path == "/api/v1/hostnames/sync":
                     dry = bool(body.get("dry_run", False))
-                    if not dry and bool(body.get("allow_elevation", True)) and not is_admin_or_root():
+                    if not dry and bool(body.get("allow_elevation", False)) and not is_admin_or_root():
                         res = run_ecosystem_install(
                             core.cfg,
                             trust_ca=False,
                             sync_hosts=True,
                             allow_elevation=True,
+                            force_prompt=bool(body.get("force_prompt", False)),
                             dry_run=False,
                         )
                         hs = res.get("hostnames") or get_hosts_sync_status(
@@ -2036,8 +2037,10 @@ def build_http_server(
                         core.cfg,
                         trust_ca=bool(body.get("trust_ca", True)),
                         sync_hosts=bool(body.get("sync_hosts", True)),
-                        allow_elevation=bool(body.get("allow_elevation", True)),
+                        allow_elevation=bool(body.get("allow_elevation", False)),
                         install_autostart=bool(body.get("install_autostart", False)),
+                        first_run_only=bool(body.get("first_run_only", False)),
+                        force_prompt=bool(body.get("force_prompt", False)),
                         dry_run=bool(body.get("dry_run", False)),
                     )
                     core.notify_state_changed()

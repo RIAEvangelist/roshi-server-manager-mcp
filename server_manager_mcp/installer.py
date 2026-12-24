@@ -293,6 +293,7 @@ def run_ecosystem_install(
     allow_elevation: bool = True,
     install_autostart: bool = False,
     first_run_only: bool = False,
+    force_prompt: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Full cross-platform install setup for Roshi's Server Manager MCP (Shared HTTPS CA + `.local` hosts)."""
@@ -348,6 +349,7 @@ def run_ecosystem_install(
             sync_hosts=sync_hosts,
             allow_elevation=allow_elevation,
             install_autostart=install_autostart,
+            force_prompt=force_prompt,
             dry_run=dry_run,
         )
     finally:
@@ -414,6 +416,7 @@ def _run_ecosystem_install_inner(
     sync_hosts: bool,
     allow_elevation: bool,
     install_autostart: bool,
+    force_prompt: bool = False,
     dry_run: bool,
 ) -> dict[str, Any]:
 
@@ -439,6 +442,8 @@ def _run_ecosystem_install_inner(
         }
 
     interactive, can_uac, env_reason = _is_interactive_environment()
+    prior_marker_exists = marker.exists()
+    prompt_allowed = force_prompt or not prior_marker_exists
     elevation_res: dict[str, Any] | None = None
     trust_res: dict[str, Any] | None = None
     hosts_res: dict[str, Any] | None = None
@@ -453,6 +458,10 @@ def _run_ecosystem_install_inner(
         if need_hosts:
             hosts_res = sync_hosts_file(db, daemon_port=cfg.daemon_port, dry_run=False)
         status = "configured"
+    elif not prompt_allowed:
+        # Initial setup prompt has already run once; never re-bomb the user with local HTTPS/UAC popups
+        # on sibling MCP startups, hostname additions, or daemon/API self-heal calls unless forced.
+        status = "prompt_already_ran_deferred_to_mdns"
     elif can_uac or interactive:
         # Prefer ONE single elevation prompt when hosts sync (or silent Machine CA trust) is requested:
         # on Windows, first show a clear Roshi-branded dialog explaining that the upcoming PowerShell UAC

@@ -124,6 +124,7 @@ def main() -> int:
             allow_elevation=not args.no_elevate,
             install_autostart=args.autostart,
             first_run_only=args.first_run,
+            force_prompt=not args.first_run,
             dry_run=args.dry_run,
         )
         if args.start_daemon and not args.dry_run:
@@ -169,7 +170,7 @@ def main() -> int:
             print(json.dumps(get_hosts_sync_status(db, daemon_port=cfg.daemon_port), indent=2, default=str))
         elif args.action == "sync":
             if args.elevate and not args.dry_run:
-                res = run_ecosystem_install(cfg, trust_ca=False, sync_hosts=True, allow_elevation=True)
+                res = run_ecosystem_install(cfg, trust_ca=False, sync_hosts=True, allow_elevation=True, force_prompt=True)
             else:
                 res = sync_hosts_file(db, daemon_port=cfg.daemon_port, dry_run=args.dry_run)
             print(json.dumps(res, indent=2, default=str))

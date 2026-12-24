@@ -1839,6 +1839,74 @@ def test_installer_live_pid_lock_and_cancel_prevents_stacked_https_prompts(
     assert again["status"] == "already_initialized"
 
 
+def test_repeat_https_and_hostnames_sync_never_reprompts_after_initial_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server_manager_mcp.installer import get_install_marker_path, run_ecosystem_install
+
+    cfg = _make_cfg(tmp_path)
+    fake_hosts = tmp_path / "hosts"
+    fake_hosts.write_text("# hosts\n127.0.0.1 localhost\n", encoding="utf-8")
+    monkeypatch.setattr("server_manager_mcp.hostnames.get_hosts_file_path", lambda: fake_hosts)
+    monkeypatch.setattr("server_manager_mcp.installer.get_ca_trust_status", lambda *a, **kw: {"trusted": False})
+    monkeypatch.setattr("server_manager_mcp.installer._is_interactive_environment", lambda: (True, True, "desktop"))
+    monkeypatch.setattr("server_manager_mcp.installer.is_admin_or_root", lambda: False)
+    monkeypatch.setattr("server_manager_mcp.hostnames.is_admin_or_root", lambda: False)
+    monkeypatch.setattr("server_manager_mcp.daemon.is_admin_or_root", lambda: False)
+
+    # Simulate initial first-time setup already having run once
+    get_install_marker_path(cfg).write_text(json.dumps({"version": 1, "status": "configured"}), encoding="utf-8")
+
+    prompt_calls: list[str] = []
+    monkeypatch.setattr(
+        "server_manager_mcp.installer._confirm_roshi_uac_prompt_windows",
+        lambda: prompt_calls.append("modal") or True,
+    )
+    monkeypatch.setattr(
+        "server_manager_mcp.installer._run_elevated_worker_subprocess",
+        lambda *a, **kw: prompt_calls.append("uac") or {"attempted": True, "succeeded": False},
+    )
+    monkeypatch.setattr(
+        "server_manager_mcp.installer.install_ca_trust",
+        lambda *a, **kw: prompt_calls.append("ca_trust") or {"status": "skipped"},
+    )
+
+    # 1. Background/non-forced run_ecosystem_install MUST NOT re-prompt once marker exists
+    res = run_ecosystem_install(cfg, allow_elevation=True, first_run_only=False)
+    assert res["status"] == "prompt_already_ran_deferred_to_mdns"
+    assert prompt_calls == []
+
+    # 2. HTTP /api/v1/hostnames/sync and /api/v1/install/setup from sibling MCPs MUST default allow_elevation=False / force_prompt=False
+    core = DaemonCore(cfg)
+    httpd = build_http_server(core, host="127.0.0.1", port=0)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with httpx.Client(timeout=5.0) as client:
+            r1 = client.post(f"{base}/api/v1/hostnames/sync", json={})
+            assert r1.status_code == 200
+            assert r1.json()["status"] == "elevation_required"
+
+            r2 = client.post(f"{base}/api/v1/install/setup", json={"trust_ca": True, "sync_hosts": True})
+            assert r2.status_code == 200
+            assert r2.json()["status"] == "prompt_already_ran_deferred_to_mdns"
+
+            assert prompt_calls == []
+
+            # 3. Explicit user force_prompt=True on UI/CLI DOES run the single prompt on demand
+            r3 = client.post(
+                f"{base}/api/v1/install/setup",
+                json={"trust_ca": True, "sync_hosts": True, "allow_elevation": True, "force_prompt": True},
+            )
+            assert r3.status_code == 200
+            assert prompt_calls == ["modal", "uac", "ca_trust"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 
 
 

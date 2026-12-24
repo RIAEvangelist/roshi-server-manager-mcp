@@ -71,6 +71,10 @@ def test_host_and_twin_web_origin_validators() -> None:
     assert is_allowed_host_header("evil.com@127.0.0.1", local_hostname="roshi.servers.local") is False
     assert is_allowed_host_header("192.168.1.50:8790", intranet_enabled=False, lan_ips=["192.168.1.50"]) is False
     assert is_allowed_host_header("192.168.1.50:8790", intranet_enabled=True, lan_ips=["192.168.1.50"]) is True
+    assert is_allowed_host_header("10.9.8.7:8790", intranet_enabled=True, lan_ips=["192.168.1.50"]) is True
+    assert is_allowed_host_header("evil.com:8790", intranet_enabled=True, lan_ips=["192.168.1.50"]) is False
+    assert is_allowed_host_header("roshi.home.arpa:8790", registered_hosts=["roshi.home.arpa"]) is True
+    assert is_allowed_host_header("unreg.home.arpa:8790", registered_hosts=["roshi.home.arpa"]) is False
 
 
 def test_server_manager_dns_rebinding_csrf_cors_pna_and_proxy(
@@ -235,12 +239,21 @@ def test_server_manager_dns_rebinding_csrf_cors_pna_and_proxy(
             assert st_sp == 403
             assert "access-control-allow-origin" not in hdr_sp
 
-        # 4. Host-only endpoints remain closed to cross-origin TWiN websites
+        # 4. Host-only endpoints remain closed to cross-origin TWiN websites (including sub-routes & slash variants)
         for restricted_path in (
             "/api/v1/hosting",
+            "/api/v1/hosting/",
+            "/api/v1//hosting",
             "/api/v1/app/open",
             "/api/v1/twin-bridge/dispatch",
             "/api/v1/tls/trust",
+            "/api/v1/certs/issued",
+            "/api/v1/certs/ca/export-sync",
+            "/api/v1/certs/ca/import-sync",
+            "/api/v1/daemon/shutdown",
+            "/api/v1/daemon/autostart",
+            "/api/v1/allowlist/rule-1",
+            "/api/v1/browser/open",
         ):
             st_host_only, hdr_ho, _ = _raw_http(
                 port,
@@ -250,6 +263,38 @@ def test_server_manager_dns_rebinding_csrf_cors_pna_and_proxy(
             )
             assert st_host_only == 403, restricted_path
             assert "access-control-allow-origin" not in hdr_ho
+
+        # Non-.local custom domain registered via cert manager works while unregistered custom domain is 403
+        from server_manager_mcp.tls import add_custom_domain
+
+        add_custom_domain(cfg, "roshi.home.arpa")
+        st_cd_ok, _, _ = _raw_http(port, "GET", "/api/v1/servers", headers={"Host": "roshi.home.arpa", "Connection": "close"})
+        assert st_cd_ok == 200
+        st_cd_bad, _, _ = _raw_http(port, "GET", "/api/v1/servers", headers={"Host": "evil.home.arpa", "Connection": "close"})
+        assert st_cd_bad == 403
+
+        # Intranet mode enabled: secondary RFC1918 IP works and external Host/Origin fail with 403 (zero NameError)
+        core.set_hosting_mode(mode="intranet", require_auth=False)
+        st_int_lan, _, _ = _raw_http(port, "GET", "/api/v1/servers", headers={"Host": "10.9.8.7:8790", "Connection": "close"})
+        assert st_int_lan == 200
+        st_int_evil, _, _ = _raw_http(port, "GET", "/api/v1/servers", headers={"Host": "evil.com:8790", "Connection": "close"})
+        assert st_int_evil == 403
+        st_int_orig, _, _ = _raw_http(
+            port,
+            "GET",
+            "/api/v1/servers",
+            headers={"Host": f"127.0.0.1:{port}", "Origin": "https://evil.com", "Connection": "close"},
+        )
+        assert st_int_orig == 403
+        core.set_hosting_mode(mode="local_only", require_auth=True)
+
+        # HEAD 403 returns empty body and Content-Length: 0
+        st_head, hdr_head, raw_head = _raw_http(
+            port, "HEAD", "/api/v1/health", headers={"Host": "evil.com", "Connection": "close"}
+        )
+        assert st_head == 403
+        assert hdr_head.get("content-length") == "0"
+        assert raw_head == b""
 
         # Extension origins remain permitted on /api/v1/twin-bridge/* preflight only
         ext_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

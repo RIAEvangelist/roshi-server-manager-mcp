@@ -1096,7 +1096,7 @@ def build_http_server(
                     self.headers.get("Host") or "",
                     local_hostname=CANONICAL_HOSTNAME,
                     mdns_hostname=primary_machine_mdns,
-                    registered_hosts=self_hosts,
+                    registered_hosts=set(self_hosts) | set(load_custom_domains(core.cfg) or ()),
                     intranet_enabled=(core.cfg.hosting_mode == "intranet" or bind_host not in ("127.0.0.1", "localhost", "::1")),
                     lan_ips=[lan_ip] if lan_ip else (),
                 ):

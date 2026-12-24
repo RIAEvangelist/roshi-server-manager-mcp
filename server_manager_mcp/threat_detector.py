@@ -591,8 +591,9 @@ class ThreatDetector:
             sig = (l.get("protocol", "TCP"), int(l.get("port", 0)), (l.get("exe_path") or l.get("process_name") or "").lower())
             current_listener_sigs.add(sig)
 
-            # Always flag registered servers that exceed their expected exposure
-            if l.get("exposure_mismatch"):
+            # Flag registered servers that exceed their expected exposure (skip unrelated/ephemeral UDP sockets)
+            is_ephemeral_udp = l.get("protocol") == "UDP" and int(l.get("port") or 0) >= 49152
+            if l.get("exposure_mismatch") and not is_ephemeral_udp:
                 candidates.append(
                     self._make_candidate(
                         category="exposure_mismatch",

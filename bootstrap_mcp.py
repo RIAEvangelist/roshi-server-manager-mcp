@@ -109,7 +109,39 @@ def _maybe_run_first_time_https_install(py: Path, env: dict[str, str]) -> None:
         if spawn_lock.exists():
             import time
 
-            if (time.time() - spawn_lock.stat().st_mtime) > 180.0:
+            lock_pid: int | None = None
+            try:
+                raw_pid = spawn_lock.read_text(encoding="utf-8", errors="ignore").strip()
+                lock_pid = int(raw_pid) if raw_pid else None
+            except Exception:
+                lock_pid = None
+
+            pid_alive = False
+            if lock_pid and lock_pid > 0:
+                if sys.platform == "win32":
+                    try:
+                        import ctypes
+
+                        handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, lock_pid)
+                        if handle:
+                            try:
+                                pid_alive = int(ctypes.windll.kernel32.WaitForSingleObject(handle, 0)) == 0x00000102
+                            finally:
+                                ctypes.windll.kernel32.CloseHandle(handle)
+                    except Exception:
+                        pid_alive = False
+                else:
+                    try:
+                        os.kill(lock_pid, 0)
+                        pid_alive = True
+                    except ProcessLookupError:
+                        pid_alive = False
+                    except PermissionError:
+                        pid_alive = True
+                    except OSError:
+                        pid_alive = False
+
+            if not pid_alive and (time.time() - spawn_lock.stat().st_mtime) > 180.0:
                 spawn_lock.unlink(missing_ok=True)
         fd = os.open(str(spawn_lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.write(fd, str(os.getpid()).encode("ascii"))

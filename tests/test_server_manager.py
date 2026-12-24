@@ -1719,6 +1719,126 @@ def test_twin_bridge_host_compacts_tabs_adopts_sid_and_windows_launcher_uses_pyt
     assert "roshi-server-manager-mcp.exe" not in bat_text
 
 
+def test_keisaku_does_not_misattribute_chrome_udp_ephemeral_port_to_registered_mcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+    from types import SimpleNamespace
+
+    from server_manager_mcp.scanner import match_registered_server
+
+    cfg = _make_cfg(tmp_path)
+    db = ServerManagerDB(cfg.db_path)
+    db.upsert_server(
+        {
+            "server_id": "truefiling-test",
+            "name": "Roshi's TrueFiling MCP",
+            "command": "python",
+            "args": ["-m", "truefiling_mcp"],
+            "port": 61808,
+            "bind_host": "127.0.0.1",
+            "expected_exposure": "local_only",
+            "status": "stopped",
+        }
+    )
+
+    chrome_udp_conn = SimpleNamespace(
+        type=socket.SOCK_DGRAM,
+        status="",
+        laddr=SimpleNamespace(ip="0.0.0.0", port=61808),
+        raddr=None,
+        pid=33620,
+    )
+    monkeypatch.setattr("server_manager_mcp.scanner.psutil.net_connections", lambda kind="inet": [chrome_udp_conn])
+    monkeypatch.setattr(
+        "server_manager_mcp.scanner._safe_proc_info",
+        lambda pid: {
+            "pid": pid,
+            "process_name": "chrome.exe",
+            "exe_path": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "cmdline": "chrome.exe --type=utility --utility-sub-type=network.mojom.NetworkService",
+            "username": r"HOST\user",
+        },
+    )
+
+    scan = scan_listening_ports(db, include_upnp=False, include_firewall=False)
+    assert all(l["port"] != 61808 for l in scan["listeners"])
+
+    detector = ThreatDetector(cfg, db)
+    alerts = detector.evaluate(scan, {"connections": []})
+    assert alerts == []
+
+    # Direct match helper: UDP and unrelated browser processes must not match a TCP Python server
+    reg_by_port = {61808: db.list_servers()[0]}
+    assert (
+        match_registered_server(
+            {},
+            reg_by_port,
+            pid=33620,
+            port=61808,
+            proto="UDP",
+            process_name="chrome.exe",
+        )
+        is None
+    )
+    assert (
+        match_registered_server(
+            {},
+            reg_by_port,
+            pid=33620,
+            port=61808,
+            proto="TCP",
+            process_name="chrome.exe",
+        )
+        is None
+    )
+
+
+def test_installer_live_pid_lock_and_cancel_prevents_stacked_https_prompts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from server_manager_mcp.installer import get_install_marker_path, run_ecosystem_install
+
+    cfg = _make_cfg(tmp_path)
+    fake_hosts = tmp_path / "hosts"
+    fake_hosts.write_text("# hosts\n127.0.0.1 localhost\n", encoding="utf-8")
+    monkeypatch.setattr("server_manager_mcp.hostnames.get_hosts_file_path", lambda: fake_hosts)
+    monkeypatch.setattr("server_manager_mcp.installer.get_ca_trust_status", lambda *a, **kw: {"trusted": False})
+
+    # 1. Even if lock is >180s old, an ALIVE PID lock must NOT be treated as stale
+    run_lock = cfg.state_dir / ".install_run.lock"
+    run_lock.write_text(str(os.getpid()), encoding="utf-8")
+    old_ts = time.time() - 3600.0
+    os.utime(run_lock, (old_ts, old_ts))
+    try:
+        dup = run_ecosystem_install(cfg, first_run_only=True)
+        assert dup["status"] == "already_in_progress"
+    finally:
+        run_lock.unlink(missing_ok=True)
+
+    # 2. Clicking Cancel on the setup prompt must NOT invoke fallback certutil prompt and must record marker
+    ca_trust_calls: list[bool] = []
+    monkeypatch.setattr("server_manager_mcp.installer._is_interactive_environment", lambda: (True, True, "desktop"))
+    monkeypatch.setattr("server_manager_mcp.installer.is_admin_or_root", lambda: False)
+    monkeypatch.setattr("server_manager_mcp.installer._confirm_roshi_uac_prompt_windows", lambda: False)
+    monkeypatch.setattr(
+        "server_manager_mcp.installer.install_ca_trust",
+        lambda *a, **kw: ca_trust_calls.append(True) or {"status": "skipped"},
+    )
+
+    res = run_ecosystem_install(cfg, first_run_only=True)
+    assert res["status"] == "declined_by_user"
+    assert res["elevation"]["declined_by_user"] is True
+    assert ca_trust_calls == []
+    assert get_install_marker_path(cfg).exists()
+
+    # Subsequent first-run startups stay silent instead of re-prompting repeatedly
+    again = run_ecosystem_install(cfg, first_run_only=True)
+    assert again["status"] == "already_initialized"
+
+
 
 
 

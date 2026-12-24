@@ -12,6 +12,7 @@ import psutil
 
 from .db import ServerManagerDB
 from .platform_net import classify_ip_scope
+from .scanner import match_registered_server
 
 
 class NetworkTrafficMonitor:
@@ -176,8 +177,16 @@ class NetworkTrafficMonitor:
                 proc_meta[pid] = self._read_proc(pid, now)
             pm = proc_meta[pid]
 
-            srv = reg_by_pid.get(pid) or reg_by_port.get(local_port)
             proto = "TCP" if c.type == socket.SOCK_STREAM else "UDP"
+            srv = match_registered_server(
+                reg_by_pid,
+                reg_by_port,
+                pid=pid,
+                port=local_port,
+                proto=proto,
+                process_name=pm["process_name"],
+                exe_path=pm["exe_path"],
+            )
             hostname = self._resolve_hostname_async(remote_ip)
 
             conn_item = {

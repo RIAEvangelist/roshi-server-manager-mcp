@@ -40,6 +40,44 @@ def get_install_marker_path(cfg: ServerManagerConfig) -> Path:
     return cfg.state_dir / INSTALL_MARKER_NAME
 
 
+def _is_pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+            if not handle:
+                return False
+            try:
+                WAIT_TIMEOUT = 0x00000102
+                res = ctypes.windll.kernel32.WaitForSingleObject(handle, 0)
+                return int(res) == WAIT_TIMEOUT
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(lock_path: Path) -> int | None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="ignore").strip()
+        return int(raw) if raw else None
+    except Exception:
+        return None
+
+
 def _windows_session_id() -> int:
     if sys.platform != "win32":
         return 0
@@ -279,12 +317,15 @@ def run_ecosystem_install(
     # Single-instance lock so parallel MCP launches never pop duplicate UAC/admin prompts
     run_lock = cfg.state_dir / ".install_run.lock"
     lock_acquired = False
-    if first_run_only and not dry_run:
+    if not dry_run:
         import time
 
         try:
-            if run_lock.exists() and (time.time() - run_lock.stat().st_mtime) > 180.0:
-                run_lock.unlink(missing_ok=True)
+            if run_lock.exists():
+                lock_pid = _read_lock_pid(run_lock)
+                age = time.time() - run_lock.stat().st_mtime
+                if age > 180.0 and not _is_pid_alive(lock_pid):
+                    run_lock.unlink(missing_ok=True)
             fd = os.open(str(run_lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             os.write(fd, str(os.getpid()).encode("ascii"))
             os.close(fd)
@@ -322,10 +363,22 @@ def _confirm_roshi_uac_prompt_windows() -> bool:
     """Show a clear, branded Roshi Server Manager dialog before Windows UAC so users know the PowerShell prompt is ours."""
     if sys.platform != "win32":
         return True
+    mutex_handle = None
     try:
         import ctypes
 
         title = "Roshi's Server Manager MCP — First-Time HTTPS Setup"
+        # Never stack multiple modal setup prompts if one is already open on desktop or held by another process
+        existing_hwnd = ctypes.windll.user32.FindWindowW(None, title)
+        if existing_hwnd:
+            return False
+        kernel32 = ctypes.windll.kernel32
+        mutex_handle = kernel32.CreateMutexW(None, True, "Local\\RoshiServerManagerHttpsSetupPrompt")
+        if mutex_handle and int(kernel32.GetLastError()) == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(mutex_handle)
+            mutex_handle = None
+            return False
+
         body = (
             "Roshi's Server Manager MCP is finishing one-time setup so your local Roshi apps "
             "(https://roshi.servers.local/, roshi.models.local, roshi.board.local) work securely over HTTPS.\n\n"
@@ -340,6 +393,15 @@ def _confirm_roshi_uac_prompt_windows() -> bool:
         return int(res) == 1  # IDOK
     except Exception:
         return True
+    finally:
+        if mutex_handle:
+            try:
+                import ctypes
+
+                ctypes.windll.kernel32.ReleaseMutex(mutex_handle)
+                ctypes.windll.kernel32.CloseHandle(mutex_handle)
+            except Exception:
+                pass
 
 
 def _run_ecosystem_install_inner(
@@ -395,6 +457,7 @@ def _run_ecosystem_install_inner(
         # Prefer ONE single elevation prompt when hosts sync (or silent Machine CA trust) is requested:
         # on Windows, first show a clear Roshi-branded dialog explaining that the upcoming PowerShell UAC
         # prompt belongs to Roshi's Server Manager MCP, then elevate once to trust CA + sync hosts!
+        declined_by_user = False
         if allow_elevation and can_uac and (need_hosts or need_trust):
             proceed = True
             if sys.platform == "win32" and interactive:
@@ -402,14 +465,15 @@ def _run_ecosystem_install_inner(
             if proceed:
                 elevation_res = _run_elevated_worker_subprocess(cfg, trust_ca=need_trust, sync_hosts=need_hosts)
             else:
+                declined_by_user = True
                 elevation_res = {"attempted": False, "succeeded": False, "declined_by_user": True}
 
         # Re-check trust after elevation (covers user cancelling UAC or non-elevated Linux/macOS);
-        # only invoke non-elevated GUI dialog fallback when on the default interactive desktop.
+        # only invoke non-elevated GUI dialog fallback when the user did NOT click Cancel.
         trust_mid = get_ca_trust_status(cfg)
-        if need_trust and not trust_mid.get("trusted") and interactive:
+        if need_trust and not trust_mid.get("trusted") and interactive and not declined_by_user:
             trust_res = install_ca_trust(cfg, hostnames, dry_run=False)
-        status = "elevation_declined_or_unavailable"
+        status = "declined_by_user" if declined_by_user else "elevation_declined_or_unavailable"
     else:
         # Non-interactive / CI / headless: certs are ready, skip GUI prompts so nothing hangs
         if need_trust and platform.system().lower() == "linux":

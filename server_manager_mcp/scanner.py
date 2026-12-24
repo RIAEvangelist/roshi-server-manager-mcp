@@ -66,6 +66,86 @@ WELL_KNOWN_SERVICES: dict[int, tuple[str, str]] = {
 }
 
 
+_BROWSER_AND_UNRELATED_UDP_PROCS = {
+    "chrome.exe",
+    "chrome",
+    "google chrome",
+    "msedge.exe",
+    "msedge",
+    "firefox.exe",
+    "firefox",
+    "brave.exe",
+    "brave",
+    "opera.exe",
+    "electron.exe",
+    "antigravity.exe",
+    "svchost.exe",
+    "system",
+}
+
+
+def _server_allows_udp(srv: dict[str, Any]) -> bool:
+    tags = {str(t).strip().lower() for t in (srv.get("tags") or []) if str(t).strip()}
+    cat = str(srv.get("category") or "").strip().lower()
+    return "udp" in tags or cat == "udp"
+
+
+def _process_conflicts_with_server(
+    srv: dict[str, Any],
+    *,
+    pid: int | None,
+    port: int,
+    process_name: str,
+    exe_path: str,
+    cmdline: str,
+) -> bool:
+    """Return True when a socket clearly belongs to another program reusing srv's port."""
+    srv_pid = srv.get("pid")
+    if srv_pid and pid and int(srv_pid) != int(pid):
+        # A different live PID owns this socket; check whether it could be a child worker of srv.
+        proc_low = (process_name or "").strip().lower()
+        if proc_low in _BROWSER_AND_UNRELATED_UDP_PROCS:
+            return True
+    if port >= 49152 and str(srv.get("status") or "").lower() == "stopped":
+        return True
+    proc_low = (process_name or "").strip().lower()
+    srv_cmd_low = f"{srv.get('command', '')} {' '.join(str(a) for a in (srv.get('args') or []))}".lower()
+    if proc_low in _BROWSER_AND_UNRELATED_UDP_PROCS and proc_low.removesuffix(".exe") not in srv_cmd_low:
+        return True
+    return False
+
+
+def match_registered_server(
+    reg_by_pid: dict[int, dict[str, Any]],
+    reg_by_port: dict[int, dict[str, Any]],
+    *,
+    pid: int | None,
+    port: int,
+    proto: str,
+    process_name: str = "",
+    exe_path: str = "",
+    cmdline: str = "",
+) -> dict[str, Any] | None:
+    """Match an active socket to a registered server without confusing UDP/browser ephemeral ports."""
+    if pid and int(pid) in reg_by_pid:
+        return reg_by_pid[int(pid)]
+    cand = reg_by_port.get(int(port)) if port else None
+    if not cand:
+        return None
+    if proto.upper() == "UDP" and not _server_allows_udp(cand):
+        return None
+    if _process_conflicts_with_server(
+        cand,
+        pid=pid,
+        port=int(port),
+        process_name=process_name,
+        exe_path=exe_path,
+        cmdline=cmdline,
+    ):
+        return None
+    return cand
+
+
 def _safe_proc_info(pid: int | None) -> dict[str, Any]:
     if not pid or pid <= 0:
         return {"pid": pid, "process_name": "system", "exe_path": "", "cmdline": "", "username": ""}
@@ -173,13 +253,19 @@ def scan_listening_ports(
 
     for c in raw_conns:
         is_tcp_listen = c.type == socket.SOCK_STREAM and c.status == psutil.CONN_LISTEN
-        # Include bound UDP servers (exclude ephemeral client UDP ports 49152-65535 unless registered)
+        # Include bound UDP servers (exclude ephemeral client UDP ports 49152-65535 unless directly owned by a registered UDP server)
+        c_port = int(c.laddr.port) if c.laddr else 0
+        c_udp_reg = reg_by_pid.get(int(c.pid)) if c.pid else None
+        if not c_udp_reg and c_port > 0:
+            port_cand = reg_by_port.get(c_port)
+            if port_cand and _server_allows_udp(port_cand):
+                c_udp_reg = port_cand
         is_udp_listen = (
             c.type == socket.SOCK_DGRAM
             and not c.raddr
             and c.laddr
-            and c.laddr.port > 0
-            and (int(c.laddr.port) < 49152 or int(c.laddr.port) in reg_by_port)
+            and c_port > 0
+            and (c_port < 49152 or bool(c_udp_reg))
         )
         if not (is_tcp_listen or is_udp_listen):
             continue
@@ -257,9 +343,16 @@ def scan_listening_ports(
         else:
             fw_note = "loopback_only"
 
-        matched_srv = reg_by_pid.get(pid) if pid else None
-        if not matched_srv:
-            matched_srv = reg_by_port.get(port)
+        matched_srv = match_registered_server(
+            reg_by_pid,
+            reg_by_port,
+            pid=pid,
+            port=port,
+            proto=proto,
+            process_name=pinfo["process_name"],
+            exe_path=pinfo["exe_path"],
+            cmdline=pinfo["cmdline"],
+        )
 
         wk_name, wk_blurb = WELL_KNOWN_SERVICES.get(port, ("", ""))
         preset_id, guessed_cat = auto_match_avatar(

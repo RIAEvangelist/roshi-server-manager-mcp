@@ -1622,10 +1622,14 @@ def render_trust_bootstrap_html(*, fingerprint_sha256: str, machine_name: str = 
     font-size: 11px; color: #9aa9be; word-break: break-all;
   }}
   .fp strong {{ display: block; color: #e6eef8; font-family: system-ui, sans-serif; margin-bottom: 4px; font-size: 11.5px; }}
+  .skip-link {{ position: fixed; inset-block-start: -120px; inset-inline-start: 14px; z-index: 200; padding: 8px 14px; border-radius: 8px; background: #38bdf8; color: #06101c; font-weight: 700; font-size: 13px; text-decoration: none; }}
+  .skip-link:focus, .skip-link:focus-visible {{ inset-block-start: 14px; }}
+  a:focus-visible, [tabindex]:focus-visible {{ outline: 2px solid #38bdf8; outline-offset: 2px; }}
 </style>
 </head>
 <body>
-  <div class="card">
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <main id="main-content" tabindex="-1" class="card">
     <div class="pill">LOCAL LAN HTTPS SETUP &bull; PUBLIC CERT ONLY</div>
     <h1>Trust Roshi Local HTTPS</h1>
     <p>Install this 1-time public Root CA certificate from <strong>{safe_host}</strong>{f" ({safe_ip})" if safe_ip else ""} to unlock green-padlock HTTPS and <strong>Add to Home Screen (PWA)</strong> across all Roshi MCPs on your Wi-Fi.</p>
@@ -1638,8 +1642,18 @@ def render_trust_bootstrap_html(*, fingerprint_sha256: str, machine_name: str = 
       <strong>SHA-256 Certificate Fingerprint (verify matches host PC):</strong>
       {safe_fp}
     </div>
-  </div>
+  </main>
   <script>
+    (function syncTrustDocumentLocale() {{
+      try {{
+        var sp = new URLSearchParams(window.location.search).get('lang');
+        var raw = sp || (navigator.languages && navigator.languages[0]) || navigator.language || 'en';
+        var loc = (typeof Intl !== 'undefined' && Intl.Locale) ? new Intl.Locale(raw) : null;
+        var base = loc ? loc.language : String(raw).split('-')[0].toLowerCase();
+        document.documentElement.lang = sp ? raw : (base || 'en');
+        document.documentElement.dir = ['ar', 'he', 'fa', 'ur'].indexOf(base) >= 0 ? 'rtl' : 'ltr';
+      }} catch (_) {{}}
+    }})();
     (function(){{
       var ua = navigator.userAgent || '';
       var box = document.getElementById('os-steps');

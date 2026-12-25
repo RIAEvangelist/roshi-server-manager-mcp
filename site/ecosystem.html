@@ -7,16 +7,17 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <nav>
+  <a class="skip-link" href="#main-content" data-i18n="skip_to_content">Skip to main content</a>
+  <nav aria-label="Primary">
     <a class="brand" href="index.html"><img src="assets/logo.png" alt="Logo" /> Roshi's Server Manager MCP</a>
     <div class="links">
-      <a href="index.html">Overview</a>
-      <a href="security.html">Security &amp; Keisaku</a>
-      <a class="active" href="ecosystem.html">Ecosystem &amp; Install</a>
-      <a href="https://github.com/RIAEvangelist/roshi-server-manager-mcp">GitHub</a>
+      <a href="index.html" data-i18n="nav_overview">Overview</a>
+      <a href="security.html" data-i18n="nav_security">Security &amp; Keisaku</a>
+      <a class="active" aria-current="page" href="ecosystem.html" data-i18n="nav_ecosystem">Ecosystem &amp; Install</a>
+      <a href="https://github.com/RIAEvangelist/roshi-server-manager-mcp" target="_blank" rel="noreferrer" data-i18n="nav_github">GitHub &#8599;</a>
     </div>
   </nav>
-  <main>
+  <main id="main-content" tabindex="-1">
     <section class="hero">
       <span class="pill">Antigravity · Hermes · Codex · Claude Code · VS Code / GitHub Copilot</span>
       <h1>Install Anywhere &amp; Connect the Roshi / TWiN Ecosystem</h1>
@@ -47,5 +48,6 @@
       <p><strong>On-Demand Roshi MCPs (auto-woken on first HTTPS visit):</strong> <code>https://roshi.certs.local</code> · <code>https://roshi.disk.local</code> · <code>https://roshi.speech.local</code> · <code>https://roshi.transcription.local</code> · <code>https://roshi.signal.local</code> · <code>https://roshi.chat.local</code> · <code>https://roshi.messages.local</code> · <code>https://roshi.recorder.local</code> · <code>https://roshi.music.local</code> · <code>https://roshi.onelegal.local</code> · <code>https://roshi.tyler.local</code> · <code>https://roshi.truefiling.local</code> · <code>https://roshi.ftr.local</code> · <code>https://roshi.chase.local</code></p>
     </section>
   </main>
+  <script src="app.js"></script>
 </body>
 </html>

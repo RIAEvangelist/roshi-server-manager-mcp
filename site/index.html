@@ -7,16 +7,17 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <nav>
+  <a class="skip-link" href="#main-content" data-i18n="skip_to_content">Skip to main content</a>
+  <nav aria-label="Primary">
     <a class="brand" href="index.html"><img src="assets/logo.png" alt="Logo" /> Roshi's Server Manager MCP</a>
     <div class="links">
-      <a class="active" href="index.html">Overview</a>
-      <a href="security.html">Security &amp; Keisaku</a>
-      <a href="ecosystem.html">Ecosystem &amp; Install</a>
-      <a href="https://github.com/RIAEvangelist/roshi-server-manager-mcp" target="_blank" rel="noreferrer">GitHub &#8599;</a>
+      <a class="active" aria-current="page" href="index.html" data-i18n="nav_overview">Overview</a>
+      <a href="security.html" data-i18n="nav_security">Security &amp; Keisaku</a>
+      <a href="ecosystem.html" data-i18n="nav_ecosystem">Ecosystem &amp; Install</a>
+      <a href="https://github.com/RIAEvangelist/roshi-server-manager-mcp" target="_blank" rel="noreferrer" data-i18n="nav_github">GitHub &#8599;</a>
     </div>
   </nav>
-  <main>
+  <main id="main-content" tabindex="-1">
     <img src="assets/roshi-server-manager-mcp-header.png" alt="Roshi's Server Manager MCP Sanctuary Banner" style="width:100%;height:auto;border-radius:16px;border:1px solid var(--border);object-fit:contain;display:block;" />
     <section class="hero">
       <span class="pill">v0.2.3 · Hermes · OpenClaw · VS Code / Copilot · Antigravity · Codex · Claude Code · Windows · macOS · Linux</span>
@@ -65,5 +66,6 @@ roshi-servers dashboard   # launches https://roshi.servers.local/</pre>
           <span style="display:inline-flex;gap:.45rem;flex-wrap:wrap;">&middot; <a href="https://pypi.org/project/roshi-server-manager-mcp/" target="_blank" rel="noopener">PyPI</a> &middot; <a href="https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.RIAEvangelist/roshi-server-manager-mcp" target="_blank" rel="noopener">Official MCP Registry</a></span>
     </footer>
   </main>
+  <script src="app.js"></script>
 </body>
 </html>

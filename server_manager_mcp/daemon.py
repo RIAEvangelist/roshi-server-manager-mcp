@@ -1200,17 +1200,31 @@ def build_http_server(
     display: none; margin-top: 16px; padding: 8px 18px; border-radius: 10px; cursor: pointer;
     background: #d4a853; color: #08101c; border: none; font-weight: 700; font-size: 13px;
   }}
+  .skip-link {{ position: fixed; inset-block-start: -120px; inset-inline-start: 14px; z-index: 200; padding: 8px 14px; border-radius: 8px; background: #38bdf8; color: #06101c; font-weight: 700; font-size: 13px; text-decoration: none; }}
+  .skip-link:focus, .skip-link:focus-visible {{ inset-block-start: 14px; }}
+  button:focus-visible, [tabindex]:focus-visible {{ outline: 2px solid #38bdf8; outline-offset: 2px; }}
 </style>
 </head>
 <body>
-  <div class="card">
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <main id="main-content" tabindex="-1" class="card">
     <div class="enso" id="spinner"></div>
     <h1>Waking {safe_name}…</h1>
     <p id="msg">Starting the local Roshi service on demand. Your app will open automatically in a moment.</p>
     <div class="host">https://{safe_host}/</div>
     <div><button id="retry" onclick="location.reload()">Retry Now</button></div>
-  </div>
+  </main>
   <script>
+    (function syncWakingDocumentLocale() {{
+      try {{
+        var sp = new URLSearchParams(window.location.search).get("lang");
+        var raw = sp || (navigator.languages && navigator.languages[0]) || navigator.language || "en";
+        var loc = (typeof Intl !== "undefined" && Intl.Locale) ? new Intl.Locale(raw) : null;
+        var base = loc ? loc.language : String(raw).split("-")[0].toLowerCase();
+        document.documentElement.lang = sp ? raw : (base || "en");
+        document.documentElement.dir = ["ar", "he", "fa", "ur"].indexOf(base) >= 0 ? "rtl" : "ltr";
+      }} catch (_) {{}}
+    }})();
     (function() {{
       var attempts = 0;
       var maxAttempts = 35;

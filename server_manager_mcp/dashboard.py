@@ -32,6 +32,19 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
     * { box-sizing: border-box; }
+    .sr-only {
+      position: absolute; width: 1px; height: 1px; overflow: hidden;
+      clip-path: inset(50%); white-space: nowrap; border: 0; padding: 0; margin: -1px;
+    }
+    .skip-link {
+      position: fixed; inset-block-start: -120px; inset-inline-start: 14px; z-index: 200;
+      padding: 8px 14px; border-radius: 8px; background: var(--accent); color: #06101c;
+      font-weight: 700; font-size: 13px; text-decoration: none;
+    }
+    .skip-link:focus, .skip-link:focus-visible { inset-block-start: 14px; }
+    a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
+      outline: 2px solid var(--accent); outline-offset: 2px;
+    }
     body {
       margin: 0;
       font-family: var(--sans);
@@ -155,20 +168,23 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
     }
     .tab-badge.alert { background: rgba(239, 68, 68, 0.25); border-color: var(--danger); color: #fecaca; }
 
-    main { max-width: 1400px; margin: 0 auto; }
+    main { max-width: 1400px; max-inline-size: 100%; min-width: 0; margin: 0 auto; overflow-x: clip; }
+    section[role="tabpanel"] { min-width: 0; max-inline-size: 100%; }
     /* Tab panels carry no padding/border themselves so hidden="until-found" renders cleanly */
-    .panel-inner { padding: 20px 24px 48px; display: grid; gap: 18px; }
+    .panel-inner { padding: 20px 24px 48px; display: grid; gap: 18px; min-width: 0; max-inline-size: 100%; }
 
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
       gap: 12px;
+      min-width: 0;
     }
     .kpi {
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 14px 16px;
+      min-width: 0;
     }
     .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
     .kpi-val { font-size: 24px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
@@ -179,6 +195,9 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 16px 18px;
+      min-width: 0;
+      max-inline-size: 100%;
+      overflow-wrap: break-word;
     }
     .card-header {
       display: flex;
@@ -199,8 +218,9 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
     /* Server Cards Gallery */
     .server-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
       gap: 16px;
+      min-width: 0;
     }
     .server-card {
       background: linear-gradient(180deg, #112036, #0d1829);
@@ -651,10 +671,15 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
     .bw-result-banner.visible { display: flex; }
     @media (max-width: 768px) {
       .bw-tab-url { max-width: 210px; }
+      header { padding: 10px 14px; }
+      .tab-bar-wrap { padding: 0 12px; }
+      .panel-inner { padding: 14px 12px 40px; }
+      main { padding-inline: 0; }
     }
   </style>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <header>
     <div class="brand">
       <img src="/assets/logo.png" alt="Roshi's Server Manager logo" />
@@ -692,28 +717,28 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
 
   <div class="tab-bar-wrap">
     <div class="tablist" role="tablist" aria-label="Server Manager Sections">
-      <button type="button" role="tab" id="tab-servers" aria-selected="true" data-panel="panel-servers">
+      <button type="button" role="tab" id="tab-servers" aria-controls="panel-servers" aria-selected="true" tabindex="0" data-panel="panel-servers">
         Servers <span class="tab-badge" id="badge-servers">0</span>
       </button>
-      <button type="button" role="tab" id="tab-ports" aria-selected="false" data-panel="panel-ports">
+      <button type="button" role="tab" id="tab-ports" aria-controls="panel-ports" aria-selected="false" tabindex="-1" data-panel="panel-ports">
         Ports & Exposure <span class="tab-badge" id="badge-ports">0</span>
       </button>
-      <button type="button" role="tab" id="tab-traffic" aria-selected="false" data-panel="panel-traffic">
+      <button type="button" role="tab" id="tab-traffic" aria-controls="panel-traffic" aria-selected="false" tabindex="-1" data-panel="panel-traffic">
         Network Traffic <span class="tab-badge" id="badge-traffic">0</span>
       </button>
-      <button type="button" role="tab" id="tab-security" aria-selected="false" data-panel="panel-security">
+      <button type="button" role="tab" id="tab-security" aria-controls="panel-security" aria-selected="false" tabindex="-1" data-panel="panel-security">
         Roshi's Watch (Keisaku) <span class="tab-badge" id="badge-alerts">0</span>
       </button>
-      <button type="button" role="tab" id="tab-browser" aria-selected="false" data-panel="panel-browser">
+      <button type="button" role="tab" id="tab-browser" aria-controls="panel-browser" aria-selected="false" tabindex="-1" data-panel="panel-browser">
         Browser Windows &amp; Tabs <span class="tab-badge" id="badge-browser">0</span>
       </button>
-      <button type="button" role="tab" id="tab-settings" aria-selected="false" data-panel="panel-settings">
+      <button type="button" role="tab" id="tab-settings" aria-controls="panel-settings" aria-selected="false" tabindex="-1" data-panel="panel-settings">
         Settings & Forensics
       </button>
     </div>
   </div>
 
-  <main>
+  <main id="main-content" tabindex="-1">
     <!-- PANEL 1: SERVERS -->
     <section id="panel-servers" role="tabpanel" aria-labelledby="tab-servers">
       <div class="panel-inner">
@@ -1421,21 +1446,42 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
     // Tabs
     const tabs = [...document.querySelectorAll('[role="tab"]')];
     const panels = [...document.querySelectorAll('[role="tabpanel"]')];
-    function selectTab(tab) {
+    function selectTab(tab, moveFocus = false) {
       for (const t of tabs) {
         const active = t === tab;
         t.setAttribute('aria-selected', String(active));
+        t.tabIndex = active ? 0 : -1;
         const p = $(t.dataset.panel);
         if (p) {
           if (active) p.removeAttribute('hidden');
           else p.setAttribute('hidden', 'until-found');
         }
       }
+      if (moveFocus && tab) tab.focus();
       if (tab && tab.id === 'tab-browser' && !state.bwLoading && !state.browserWindows) {
         void refreshBrowserWindows();
       }
     }
-    tabs.forEach((t) => t.addEventListener('click', () => selectTab(t)));
+    tabs.forEach((t, idx) => {
+      t.addEventListener('click', () => selectTab(t));
+      t.addEventListener('keydown', (ev) => {
+        const isRtl = document.documentElement.dir === 'rtl';
+        let nextIdx = -1;
+        if (ev.key === 'ArrowRight') {
+          nextIdx = isRtl ? (idx - 1 + tabs.length) % tabs.length : (idx + 1) % tabs.length;
+        } else if (ev.key === 'ArrowLeft') {
+          nextIdx = isRtl ? (idx + 1) % tabs.length : (idx - 1 + tabs.length) % tabs.length;
+        } else if (ev.key === 'Home') {
+          nextIdx = 0;
+        } else if (ev.key === 'End') {
+          nextIdx = tabs.length - 1;
+        }
+        if (nextIdx >= 0) {
+          ev.preventDefault();
+          selectTab(tabs[nextIdx], true);
+        }
+      });
+    });
     panels.forEach((p) => p.addEventListener('beforematch', () => {
       const t = tabs.find((x) => x.dataset.panel === p.id);
       if (t) selectTab(t);
@@ -2740,6 +2786,18 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       };
     }
 
+    function syncDashboardDocumentLocale() {
+      try {
+        const sp = new URLSearchParams(window.location.search).get('lang');
+        const raw = sp || (navigator.languages && navigator.languages[0]) || navigator.language || 'en';
+        const loc = (typeof Intl !== 'undefined' && Intl.Locale) ? new Intl.Locale(raw) : null;
+        const base = loc ? loc.language : String(raw).split('-')[0].toLowerCase();
+        document.documentElement.lang = sp ? raw : (base || 'en');
+        document.documentElement.dir = ['ar', 'he', 'fa', 'ur'].includes(base) ? 'rtl' : 'ltr';
+      } catch (_) {}
+    }
+
+    syncDashboardDocumentLocale();
     loadPresets().then(refreshNow).then(connectSSE);
   </script>
 </body>

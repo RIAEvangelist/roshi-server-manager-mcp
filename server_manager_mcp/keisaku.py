@@ -847,9 +847,13 @@ def render_keisaku_standalone_html(alert: dict[str, Any], daemon_url: str) -> st
       border-radius: 7px; padding: 4px 10px; font-size: 11.5px; font-weight: 600;
     }}
     .turn-off-btn:hover {{ background: rgba(148,163,184,0.14); color: #fff; border-color: rgba(212,168,83,0.65); }}
+    .skip-link {{ position: fixed; inset-block-start: -120px; inset-inline-start: 14px; z-index: 200; padding: 8px 14px; border-radius: 8px; background: var(--accent); color: #06101c; font-weight: 700; font-size: 13px; text-decoration: none; }}
+    .skip-link:focus, .skip-link:focus-visible {{ inset-block-start: 14px; }}
+    a:focus-visible, button:focus-visible, input:focus-visible, summary:focus-visible, [tabindex]:focus-visible {{ outline: 2px solid var(--accent); outline-offset: 2px; }}
   </style>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
   <div class="head">
     <img src="/assets/logo.png" alt="Roshi's Keisaku" />
     <div>
@@ -860,7 +864,7 @@ def render_keisaku_standalone_html(alert: dict[str, Any], daemon_url: str) -> st
       <h1>{esc(alert.get("title") or "Suspicious Activity Detected")}</h1>
     </div>
   </div>
-  <main>
+  <main id="main-content" tabindex="-1">
     <div class="box">{esc(alert.get("summary") or "")}</div>
     <div class="facts">
       <div><strong>Offender:</strong> {esc(alert.get("process_name") or "unknown")} (PID {esc(alert.get("pid") or "n/a")}){meta_suffix}</div>
@@ -938,6 +942,16 @@ def render_keisaku_standalone_html(alert: dict[str, Any], daemon_url: str) -> st
         document.querySelectorAll('button').forEach((b) => b.disabled = false);
       }}
     }}
+    (function syncKeisakuDocumentLocale() {{
+      try {{
+        const sp = new URLSearchParams(window.location.search).get('lang');
+        const raw = sp || (navigator.languages && navigator.languages[0]) || navigator.language || 'en';
+        const loc = (typeof Intl !== 'undefined' && Intl.Locale) ? new Intl.Locale(raw) : null;
+        const base = loc ? loc.language : String(raw).split('-')[0].toLowerCase();
+        document.documentElement.lang = sp ? raw : (base || 'en');
+        document.documentElement.dir = ['ar', 'he', 'fa', 'ur'].includes(base) ? 'rtl' : 'ltr';
+      }} catch (_) {{}}
+    }})();
   </script>
 </body>
 </html>"""

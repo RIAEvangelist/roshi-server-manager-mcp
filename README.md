@@ -15,6 +15,8 @@
   <a href="https://riaevangelist.github.io/roshi-server-manager-mcp/"><strong>Documentation Site</strong></a> ·
   <a href="https://riaevangelist.github.io/roshi-server-manager-mcp/security.html">Security &amp; Keisaku</a> ·
   <a href="https://riaevangelist.github.io/roshi-server-manager-mcp/ecosystem.html">Ecosystem &amp; Install</a> ·
+  <a href="https://roshi.thewizardnexus.com/"><strong>Roshi Storefront</strong></a> ·
+  <a href="https://thewizardnexus.com/"><strong>The Wizard Nexus</strong></a> ·
   <a href="https://github.com/RIAEvangelist/roshi-server-manager-mcp"><strong>GitHub Repository</strong></a>
 </p>
 
@@ -47,7 +49,7 @@
 
 **Cross-platform (Windows, macOS, Linux) local server & port manager, `roshi.<service>.local` hostname router, exposure scanner, live network traffic monitor, behavioral threat detector, and Roshi's Keisaku warning & remediation guardian.**
 
-Built with **first-class support for Hermes, OpenClaw, goose, Cline, Continue, VS Code / GitHub Copilot, Ollama / local open-source AI stacks, Antigravity, Codex, and Claude Code** — exposing standard `stdio` MCP (`bootstrap_mcp.py`), a standalone CLI (`roshi-servers`), and a local HTTPS REST + SSE API (`https://roshi.servers.local`) with zero vendor lock-in. Serves as the central **Local-Only / Intranet (LAN) Hosting control plane** for all 11 canonical Roshi MCPs: **Speech** (`https://roshi.speech.local`), **Model Manager** (`https://roshi.models.local`), **Agent Board** (`https://roshi.board.local`), **Recorder** (`https://roshi.recorder.local`), **Signal** (`https://roshi.signal.local`), **Google Chat** (`https://roshi.chat.local`), **Google Messages** (`https://roshi.messages.local`), **Server Manager** (`https://roshi.servers.local`), **Transcription** (`https://roshi.transcription.local`), **One Legal** (`https://roshi.onelegal.local`), and **Environment Manager** (`https://roshi.env.local`).
+Built with **first-class support for Hermes, OpenClaw, goose, Cline, Continue, VS Code / GitHub Copilot, Ollama / local open-source AI stacks, Antigravity, Codex, and Claude Code** — exposing standard `stdio` MCP (`bootstrap_mcp.py`), a standalone CLI (`roshi-servers`), and an accessible (**WAI-ARIA 1.2 + 10-locale auto-init + Arabic RTL**) local HTTPS REST + SSE control plane (`https://roshi.servers.local/`) with zero vendor lock-in. Routes all **31+ cataloged Roshi MCPs** (browse the full suite at [Roshi Environment Storefront](https://roshi.thewizardnexus.com/)), including the Core Boot Quartet and foundational services: **Speech** (`https://roshi.speech.local`), **Model Manager** (`https://roshi.models.local`), **Agent Board** (`https://roshi.board.local`), **Recorder** (`https://roshi.recorder.local`), **Signal** (`https://roshi.signal.local`), **Google Chat** (`https://roshi.chat.local`), **Google Messages** (`https://roshi.messages.local`), **Server Manager** (`https://roshi.servers.local`), **Transcription** (`https://roshi.transcription.local`), **One Legal** (`https://roshi.onelegal.local`), and **Environment Manager** (`https://roshi.env.local`).
 
 ## What It Does
 
@@ -107,7 +109,7 @@ chmod +x setup.sh && ./setup.sh
 Installing `roshi-server-manager-mcp` (via `setup.ps1`, `setup.sh`, or zero-touch MCP `bootstrap_mcp.py` on first launch) automatically runs the one-time **Shared Roshi Local HTTPS + Hostname Setup**:
 - Generates a single reusable **Roshi Local Ecosystem Root CA** (`~/.roshi-server-manager-mcp/certs/roshi-local-ca.crt`) and multi-SAN leaf cert covering every `roshi.<service>.local` and `roshi.<service>.localhost` domain.
 - Trusts the Root CA in your OS trust store (Windows Root Store, macOS Keychain, or Linux system/NSS store) and syncs all canonical `roshi.<service>.local` entries to your OS `hosts` file in one step (with graceful zero-admin `https://roshi.<service>.localhost/` fallback if you decline elevation).
-- Terminates HTTPS on port `443` and routes all 11 canonical Roshi MCPs by `Host` header:
+- Terminates HTTPS on port `443` and routes all 31+ Roshi MCP local domains by `Host` header (core control-plane & starter routes include):
   - `https://roshi.speech.local/` (port 8765)
   - `https://roshi.models.local/` (port 8780)
   - `https://roshi.board.local/` (port 8785)
@@ -139,3 +141,9 @@ Installing `roshi-server-manager-mcp` (via `setup.ps1`, `setup.sh`, or zero-touc
 ## Private Data Locations
 - State DB, logs, settings, cached threat intel: `~/.roshi-server-manager-mcp/`
 - Uploaded server avatars & Keisaku forensic snapshots: `~/RoshiServers/`
+
+## TWiN Ecosystem & License
+
+- **The Wizard Nexus (TWiN):** [thewizardnexus.com](https://thewizardnexus.com/) · [Engineering Tools](https://thewizardnexus.com/technology.html) · [Roshi Storefront](https://roshi.thewizardnexus.com/) · [Redress](https://redress.thewizardnexus.com/) · [Sentinel](https://sentinel.thewizardnexus.com/)
+- **Accessibility & i18n:** Dashboard and [Documentation Site](https://riaevangelist.github.io/roshi-server-manager-mcp/) ship with WAI-ARIA 1.2 landmarks, 375px mobile navigation, and 10-locale auto-detection (`en`, `es`, `zh`, `ja`, `ko`, `vi`, `ar` RTL, `tl`, `fr`, `de`).
+- **License:** MIT — see [`LICENSE`](LICENSE) (c) 2026 RIAEvangelist (Roshi).
